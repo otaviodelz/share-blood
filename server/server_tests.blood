@@ -1,0 +1,190 @@
+namespace server
+
+test "hub creates rooms, tracks viewers, publishes frames and cleans up" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        let code = hub.create_room()?
+        assert code.len() == 6
+        assert hub.active_room_count() == 1
+
+        let j1 = hub.join_room(code)
+        assert j1 == .Some(1)
+        let j2 = hub.join_room(code)
+        assert j2 == .Some(2)
+
+        let raw: Vec<u8> = b"FRAME_PAYLOAD"
+        let vc = hub.publish_frame(code, protocol.CODEC_JPEG, move raw)
+        assert vc == .Some(2)
+
+        let p1 = hub.poll_viewer(code, 0)
+        match move p1 {
+            .Active { viewers, frame_seq, frame_packet } => {
+                assert viewers == 2
+                assert frame_seq == 1
+                assert frame_packet.is_some()
+            }
+            .Closed => assert false
+        }
+
+        // Same sequence returns no duplicate frame packet.
+        let p2 = hub.poll_viewer(code, 1)
+        match move p2 {
+            .Active { frame_packet, .. } => assert frame_packet.is_none()
+            .Closed => assert false
+        }
+
+        // Host closes while viewers are still connected -> marked Closed until last leaves.
+        hub.close_room(code)
+        let p3 = hub.poll_viewer(code, 1)
+        assert p3 is .Closed
+        assert hub.join_room(code).is_none()
+
+        hub.leave_room(code)
+        assert hub.active_room_count() == 1
+        hub.leave_room(code)
+        assert hub.active_room_count() == 0
+    }
+}
+
+test "hub maintains H.264 GOP from latest keyframe for late-joining viewers" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        let code = hub.create_room()?
+        assert hub.join_room(code) == .Some(1)
+
+        // Delta before first keyframe is safely ignored.
+        let d0: Vec<u8> = b"D0"
+        assert hub.publish_frame(code, protocol.CODEC_H264_DELTA, move d0) == .Some(1)
+        let p0 = hub.poll_viewer(code, 0)
+        assert p0 is .Active { frame_packet: .None, .. }
+
+        // Keyframe + 2 deltas.
+        let k1: Vec<u8> = b"KEY1"
+        let d1: Vec<u8> = b"DEL1"
+        let d2: Vec<u8> = b"DEL2"
+        assert hub.publish_frame(code, protocol.CODEC_H264_KEY, move k1) == .Some(1)
+        assert hub.publish_frame(code, protocol.CODEC_H264_DELTA, move d1) == .Some(1)
+        assert hub.publish_frame(code, protocol.CODEC_H264_DELTA, move d2) == .Some(1)
+
+        // Late-joining viewer (last_seq = 0) gets KEY1 first, then DEL1, then DEL2 in order!
+        let r1 = hub.poll_viewer(code, 0)
+        let .Active { frame_seq: s1, frame_packet: .Some(pk1), .. } = r1 else { assert false; return }
+        assert pk1.view_of().eq(b"KEY1")
+
+        let r2 = hub.poll_viewer(code, s1)
+        let .Active { frame_seq: s2, frame_packet: .Some(pk2), .. } = r2 else { assert false; return }
+        assert pk2.view_of().eq(b"DEL1")
+
+        let r3 = hub.poll_viewer(code, s2)
+        let .Active { frame_seq: s3, frame_packet: .Some(pk3), .. } = r3 else { assert false; return }
+        assert pk3.view_of().eq(b"DEL2")
+
+        // Caught up -> None.
+        let r4 = hub.poll_viewer(code, s3)
+        assert r4 is .Active { frame_packet: .None, .. }
+
+        // New keyframe replaces GOP; viewer behind old GOP jumps cleanly to KEY2.
+        let k2: Vec<u8> = b"KEY2"
+        assert hub.publish_frame(code, protocol.CODEC_H264_KEY, move k2) == .Some(1)
+        let r5 = hub.poll_viewer(code, 0)
+        let .Active { frame_packet: .Some(pk4), .. } = r5 else { assert false; return }
+        assert pk4.view_of().eq(b"KEY2")
+    }
+}
+
+test "relay server streams frames from host to two viewers over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let srv = fork {
+                let _ = try serve_listener(listener, 8, false)
+            }
+            defer {
+                tok.cancel()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1) Host connects and creates room.
+            let host_fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move host_fd)
+            let host_reader = protocol.ConnReader.new()
+            let host_tx = std.bytes.Bytes.new()
+            protocol.send_message(host_fd, .HelloHost, mut host_tx)?
+
+            let created = host_reader.read_message(host_fd)?
+            let .RoomCreated { code } = created else {
+                assert false
+                return
+            }
+            assert code.len() == 6
+
+            // 2) Invalid code returns Error.
+            let bad_fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move bad_fd)
+            let bad_reader = protocol.ConnReader.new()
+            let bad_tx = std.bytes.Bytes.new()
+            protocol.send_message(bad_fd, .JoinRoom { code: "ZZZZZZ" }, mut bad_tx)?
+            let err_msg = bad_reader.read_message(bad_fd)?
+            assert err_msg is .Error { code: protocol.ERR_ROOM_NOT_FOUND, .. }
+
+            // 3) Two viewers join with the generated code (one lowercase with hyphen).
+            let v1_fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move v1_fd)
+            let v1_reader = protocol.ConnReader.new()
+            let v1_tx = std.bytes.Bytes.new()
+            protocol.send_message(v1_fd, .JoinRoom { code: protocol.format_code(code) }, mut v1_tx)?
+            let j1 = v1_reader.read_message(v1_fd)?
+            assert j1 is .Joined { viewers: 1, .. }
+
+            let v2_fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move v2_fd)
+            let v2_reader = protocol.ConnReader.new()
+            let v2_tx = std.bytes.Bytes.new()
+            protocol.send_message(v2_fd, .JoinRoom { code: code.clone() }, mut v2_tx)?
+            let j2 = v2_reader.read_message(v2_fd)?
+            assert j2 is .Joined { viewers: 2, .. }
+
+            // 4) Host sends a frame -> both viewers receive it, host gets ViewerCount(2).
+            let payload: Vec<u8> = b"\xff\xd8FAKE_JPEG\xff\xd9"
+            protocol.send_message(
+                host_fd,
+                .Frame { seq: 1, width: 640, height: 360, codec: protocol.CODEC_JPEG, data: payload },
+                mut host_tx
+            )?
+
+            let host_vc = host_reader.read_message(host_fd)?
+            let .ViewerCount { count } = host_vc else {
+                assert false
+                return
+            }
+            assert count == 2
+
+            // Viewer 1 may get ViewerCount(2) then Frame.
+            let got_v1_frame = false
+            for _ in 0..4 {
+                let m = v1_reader.read_message(v1_fd)?
+                if m is .Frame { seq: 1, width: 640, height: 360, .. } {
+                    got_v1_frame = true
+                    break
+                }
+            }
+            assert got_v1_frame
+
+            let m2 = v2_reader.read_message(v2_fd)?
+            assert m2 is .Frame { seq: 1, width: 640, height: 360, .. }
+
+            // 5) Host sends StopShare -> viewers receive StopShare.
+            protocol.send_message(host_fd, .StopShare, mut host_tx)?
+            let stop1 = v1_reader.read_message(v1_fd)?
+            assert stop1 is .StopShare
+        }
+    }
+}

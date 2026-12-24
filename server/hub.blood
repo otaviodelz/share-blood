@@ -1,0 +1,224 @@
+namespace server
+
+pub const MAX_GOP_FRAMES: u64 = 128
+
+/// One pre-encoded wire packet inside an active H.264 GOP ring.
+pub struct GopPacket {
+    pub seq: u64
+    pub packet: Vec<u8>
+}
+
+/// State of a single active or recently closed screen-share room.
+pub struct Room {
+    pub code: str
+    pub active: bool
+    pub viewer_count: u32
+    pub frame_seq: u64
+    pub frame_packet: Vec<u8>
+    pub gop: Vec<GopPacket>
+}
+
+/// Snapshot returned to a viewer polling a room.
+pub enum ViewerPoll {
+    Active {
+        viewers: u32
+        frame_seq: u64
+        frame_packet: Option<Vec<u8>>
+    }
+    Closed
+}
+
+/// In-memory room registry protected by a mutex in the server.
+pub struct Hub {
+    rooms: std.SecureMap<str, Room>
+    total_rooms_created: u64 = 0
+}
+
+pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
+    Hub {
+        rooms: std.SecureMap.new<str, Room>()?
+        total_rooms_created: 0
+    }
+}
+
+/// Allocates a new unique share code and inserts the room into `hub`.
+pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop (attempt: u64 = 0) {
+        let rand_bytes = std.sys.Random.bytes(6)?
+        let code = protocol.generate_code(rand_bytes)
+        if !hub.rooms.contains(code) || attempt > 64 {
+            let room = Room {
+                code: code.clone()
+                active: true
+                viewer_count: 0
+                frame_seq: 0
+                frame_packet: []
+                gop: []
+            }
+            hub.rooms.insert(move code.clone(), move room)
+            hub.total_rooms_created += 1
+            return code
+        }
+        continue(attempt + 1)
+    }
+}
+
+/// Registers a viewer in an active room and returns the updated viewer count.
+pub fn Hub.join_room(mut hub: Hub, code: str) -> Option<u32> {
+    let cur = hub.rooms.remove(code)
+    let .Some(room) = cur else {
+        return .None
+    }
+    if !room.active {
+        hub.rooms.insert(move room.code.clone(), move room)
+        return .None
+    }
+    let next_count = room.viewer_count + 1
+    let updated = Room { viewer_count: next_count, ..room }
+    hub.rooms.insert(move updated.code.clone(), move updated)
+    .Some(next_count)
+}
+
+/// Removes a viewer from a room, deleting closed rooms once the last viewer leaves.
+pub fn Hub.leave_room(mut hub: Hub, code: str) {
+    let cur = hub.rooms.remove(code)
+    let .Some(room) = cur else {
+        return
+    }
+    let next_count: u32 = if room.viewer_count > 0 { room.viewer_count - 1 } else { 0 }
+    if !room.active && next_count == 0 {
+        return
+    }
+    let updated = Room { viewer_count: next_count, ..room }
+    hub.rooms.insert(move updated.code.clone(), move updated)
+}
+
+/// Publishes a pre-encoded frame packet to a room and returns the current viewer count.
+/// For H.264 streams, maintains the current GOP starting at the latest keyframe so late-joining
+/// viewers receive an immediate IDR keyframe followed by in-order delta frames.
+pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8>) -> Option<u32> {
+    let cur = hub.rooms.remove(code)
+    let .Some(room) = cur else {
+        return .None
+    }
+    if !room.active {
+        hub.rooms.insert(move room.code.clone(), move room)
+        return .None
+    }
+    let viewers = room.viewer_count
+    let next_seq = room.frame_seq + 1
+    let gop = room.gop
+    let single_pkt: Vec<u8> = []
+
+    if codec == protocol.CODEC_H264_KEY {
+        gop.clear()
+        gop.push(GopPacket { seq: next_seq, packet: move packet })
+    } else if codec == protocol.CODEC_H264_DELTA {
+        if !gop.is_empty() && gop.len() < MAX_GOP_FRAMES {
+            gop.push(GopPacket { seq: next_seq, packet: move packet })
+        }
+    } else {
+        gop.clear()
+        single_pkt = move packet
+    }
+
+    let updated = Room {
+        frame_seq: next_seq
+        frame_packet: move single_pkt
+        gop: move gop
+        ..room
+    }
+    hub.rooms.insert(move updated.code.clone(), move updated)
+    .Some(viewers)
+}
+
+/// Returns the current viewer count for an active room without publishing a frame.
+pub fn Hub.viewer_count(hub: Hub, code: str) -> Option<u32> {
+    let room = hub.rooms.get_view(code)
+    if room is .Some(r) {
+        if r.active { .Some(r.viewer_count) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Marks a room closed so viewers receive StopShare; removes immediately if no viewers remain.
+pub fn Hub.close_room(mut hub: Hub, code: str) {
+    let cur = hub.rooms.remove(code)
+    let .Some(room) = cur else {
+        return
+    }
+    if room.viewer_count == 0 {
+        return
+    }
+    let updated = Room {
+        active: false
+        frame_packet: []
+        gop: []
+        ..room
+    }
+    hub.rooms.insert(move updated.code.clone(), move updated)
+}
+
+/// Polls the room state for a viewer that has already received up to `last_seq`.
+pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
+    let room = hub.rooms.get_view(code)
+    let .Some(r) = room else {
+        return .Closed
+    }
+    if !r.active {
+        return .Closed
+    }
+
+    // H.264 GOP mode: deliver keyframe first for new/behind viewers, then consecutive deltas.
+    if !r.gop.is_empty() {
+        let gop_len = r.gop.len()
+        let first_seq = r.gop[0].seq
+        let latest_seq = r.gop[gop_len - 1].seq
+        if last_seq >= latest_seq {
+            return .Active {
+                viewers: r.viewer_count
+                frame_seq: last_seq
+                frame_packet: .None
+            }
+        }
+        if last_seq < first_seq {
+            return .Active {
+                viewers: r.viewer_count
+                frame_seq: first_seq
+                frame_packet: .Some(r.gop[0].packet.clone())
+            }
+        }
+        let next_idx = (last_seq - first_seq) + 1
+        if next_idx < gop_len {
+            let entry = r.gop[next_idx]
+            return .Active {
+                viewers: r.viewer_count
+                frame_seq: entry.seq
+                frame_packet: .Some(entry.packet.clone())
+            }
+        }
+        return .Active {
+            viewers: r.viewer_count
+            frame_seq: last_seq
+            frame_packet: .None
+        }
+    }
+
+    // Single-frame mode (JPEG / RGBA): always jump directly to the latest frame.
+    let pkt: Option<Vec<u8>> = if r.frame_seq > last_seq && !r.frame_packet.is_empty() {
+        .Some(r.frame_packet.clone())
+    } else {
+        .None
+    }
+    .Active {
+        viewers: r.viewer_count
+        frame_seq: r.frame_seq
+        frame_packet: move pkt
+    }
+}
+
+/// Number of currently tracked rooms.
+pub fn Hub.active_room_count(hub: Hub) -> u64 {
+    hub.rooms.len()
+}

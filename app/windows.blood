@@ -1,0 +1,178 @@
+namespace app
+
+/// Metadata for a single desktop window discovered via the compositor (Hyprland).
+@derive(Eq)
+pub struct WindowEntry {
+    pub address: str
+    pub class_name: str
+    pub title: str
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub workspace_id: i64
+}
+
+/// What source the host is sharing.
+@derive(Eq)
+pub enum CaptureTarget {
+    FullScreen
+    Window { entry: WindowEntry }
+    Portal
+}
+
+/// Formats `WxH+X+Y` for `gpu-screen-recorder -w WxH+X+Y`.
+pub fn WindowEntry.region_spec(win: WindowEntry) -> str {
+    let rx: i64 = if win.x < 0 { 0 } else { win.x }
+    let ry: i64 = if win.y < 0 { 0 } else { win.y }
+    "${win.w}x${win.h}+$rx+$ry"
+}
+
+/// Formats `X,Y WxH` for `grim -g "X,Y WxH"`.
+pub fn WindowEntry.grim_geometry(win: WindowEntry) -> str {
+    let rx: i64 = if win.x < 0 { 0 } else { win.x }
+    let ry: i64 = if win.y < 0 { 0 } else { win.y }
+    "$rx,$ry ${win.w}x${win.h}"
+}
+
+/// Truncates a UTF-8 string safely to at most `max_chars` characters, appending "..." if trimmed.
+pub fn truncate_label(s: str, max_chars: u64) -> str {
+    if max_chars <= 3 {
+        return s.clone()
+    }
+    let count: u64 = 0
+    let cut_byte: u64 = s.len()
+    let byte_pos: u64 = 0
+    for c in s.chars() {
+        if count == max_chars - 3 {
+            cut_byte = byte_pos
+        }
+        count += 1
+        // Advance UTF-8 byte length of scalar `c`.
+        let step: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        byte_pos += step
+    }
+    if count <= max_chars {
+        return s.clone()
+    }
+    let prefix: view str = s[..cut_byte]
+    let out = prefix.to_owned()
+    out.push("...")
+    out
+}
+
+/// Short readable name for a window entry (class + title).
+pub fn WindowEntry.short_name(win: WindowEntry) -> str {
+    let base = if !win.title.is_empty() && !win.class_name.is_empty() {
+        "${win.class_name} - ${win.title}"
+    } else if !win.title.is_empty() {
+        win.title.clone()
+    } else if !win.class_name.is_empty() {
+        win.class_name.clone()
+    } else {
+        win.address.clone()
+    }
+    truncate_label(base, 44)
+}
+
+/// Parses JSON output from `hyprctl clients -j` into a sorted list of visible windows.
+pub fn parse_hyprland_clients(json_bytes: [u8]) -> Vec<WindowEntry> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_bytes)
+    let out = Vec.new<WindowEntry>()
+    loop {
+        let next = cur.next_elem()?
+        let .Some(elem) = next else {
+            break
+        }
+        let mapped = elem.bool_or("mapped", true)?
+        let hidden = elem.bool_or("hidden", false)?
+        if !mapped || hidden {
+            continue
+        }
+        let address = elem.str_or("address", "")?
+        let class_name = elem.str_or("class", "")?
+        let title = elem.str_or("title", "")?
+
+        let x: i64 = 0
+        let y: i64 = 0
+        if elem.opt_field("at")? is .Some(at_cur) {
+            if (try at_cur.index(0)) is .Ok(c0) {
+                x = (try c0.as_i64()).ok() ?? 0
+            }
+            if (try at_cur.index(1)) is .Ok(c1) {
+                y = (try c1.as_i64()).ok() ?? 0
+            }
+        }
+
+        let w: i64 = 0
+        let h: i64 = 0
+        if elem.opt_field("size")? is .Some(sz_cur) {
+            if (try sz_cur.index(0)) is .Ok(c0) {
+                w = (try c0.as_i64()).ok() ?? 0
+            }
+            if (try sz_cur.index(1)) is .Ok(c1) {
+                h = (try c1.as_i64()).ok() ?? 0
+            }
+        }
+
+        if w <= 0 || h <= 0 {
+            continue
+        }
+
+        let workspace_id: i64 = 0
+        if elem.opt_field("workspace")? is .Some(ws_cur) {
+            workspace_id = ws_cur.i64_or("id", 0)?
+        }
+
+        // Skip ShareBlood's own window so the user picks another app cleanly.
+        if title.starts_with("ShareBlood") {
+            continue
+        }
+
+        out.push(WindowEntry {
+            address
+            class_name
+            title
+            x
+            y
+            w
+            h
+            workspace_id
+        })
+    }
+
+    out.sort_by { a, b =>
+        let ws_cmp = a.workspace_id.cmp(b.workspace_id)
+        if ws_cmp is .Equal {
+            a.class_name.cmp(b.class_name)
+        } else {
+            ws_cmp
+        }
+    }
+    out
+}
+
+/// Queries the running Hyprland compositor for open windows via `hyprctl clients -j`.
+pub fn list_open_windows() -> Vec<WindowEntry> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "hyprctl"
+        args: ["clients", "-j"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2_000_000_000
+    }
+    let out_res = try std.sys.run_bytes(cmd, 2_000_000)
+    let out = match move out_res {
+        .Ok(o) => o
+        .Err(_) => return []
+    }
+    if !(out.status is .Code { code: 0 }) || out.stdout.is_empty() {
+        return []
+    }
+    let parsed = try parse_hyprland_clients(out.stdout)
+    match move parsed {
+        .Ok(list) => list
+        .Err(_) => []
+    }
+}

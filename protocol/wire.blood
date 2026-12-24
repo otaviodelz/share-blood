@@ -1,0 +1,226 @@
+namespace protocol
+
+pub const MAGIC_0: u8 = 'S'
+pub const MAGIC_1: u8 = 'B'
+pub const HEADER_LEN: u64 = 8
+pub const MAX_PAYLOAD_LEN: u64 = 16_777_216
+pub const FRAME_META_LEN: u64 = 17
+
+pub const TAG_HELLO_HOST: u8 = 1
+pub const TAG_ROOM_CREATED: u8 = 2
+pub const TAG_JOIN_ROOM: u8 = 3
+pub const TAG_JOINED: u8 = 4
+pub const TAG_FRAME: u8 = 5
+pub const TAG_VIEWER_COUNT: u8 = 6
+pub const TAG_STOP_SHARE: u8 = 7
+pub const TAG_ERROR: u8 = 8
+pub const TAG_PING: u8 = 9
+pub const TAG_PONG: u8 = 10
+
+pub const CODEC_JPEG: u8 = 1
+pub const CODEC_PNG: u8 = 2
+pub const CODEC_RGBA: u8 = 3
+pub const CODEC_H264_KEY: u8 = 4
+pub const CODEC_H264_DELTA: u8 = 5
+
+pub const ERR_ROOM_NOT_FOUND: u8 = 1
+pub const ERR_INVALID_CODE: u8 = 2
+pub const ERR_PROTOCOL: u8 = 3
+pub const ERR_HOST_DISCONNECTED: u8 = 4
+pub const ERR_SERVER_BUSY: u8 = 5
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    BadMagic
+    PayloadTooLarge { len: u64 }
+    UnknownTag { tag: u8 }
+    TruncatedPayload
+    BadUtf8
+    ConnectionClosed
+}
+
+@derive(Eq)
+pub enum Message {
+    HelloHost
+    RoomCreated { code: str }
+    JoinRoom { code: str }
+    Joined { code: str, viewers: u32 }
+    Frame { seq: u64, width: u32, height: u32, codec: u8, data: Vec<u8> }
+    ViewerCount { count: u32 }
+    StopShare
+    Error { code: u8, message: str }
+    Ping { nonce: u64 }
+    Pong { nonce: u64 }
+}
+
+pub enum DecodeStep {
+    NeedMore
+    Ready { msg: Message, consumed: u64 }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, tag: u8, payload_len: u64) {
+    out.push_byte(MAGIC_0)
+    out.push_byte(MAGIC_1)
+    out.push_byte(tag)
+    out.push_byte(0)
+    out.push_u32_be(payload_len.to_u32())
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32() << 24
+    let b1 = b[at + 1].to_u32() << 16
+    let b2 = b[at + 2].to_u32() << 8
+    let b3 = b[at + 3].to_u32()
+    b0 | b1 | b2 | b3
+}
+
+priv fn read_u64_be(b: [u8], at: u64) -> u64 {
+    let hi = read_u32_be(b, at).to_u64() << 32
+    let lo = read_u32_be(b, at + 4).to_u64()
+    hi | lo
+}
+
+/// Encodes a protocol message into `out`, appending a framed packet.
+pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
+    match msg {
+        .HelloHost => push_header(mut out, TAG_HELLO_HOST, 0)
+        .RoomCreated { code } => {
+            push_header(mut out, TAG_ROOM_CREATED, code.len())
+            out.push_str(code)
+        }
+        .JoinRoom { code } => {
+            push_header(mut out, TAG_JOIN_ROOM, code.len())
+            out.push_str(code)
+        }
+        .Joined { code, viewers } => {
+            push_header(mut out, TAG_JOINED, 4 + code.len())
+            out.push_u32_be(viewers)
+            out.push_str(code)
+        }
+        .Frame { seq, width, height, codec, data } => {
+            push_header(mut out, TAG_FRAME, FRAME_META_LEN + data.len())
+            out.push_u64_be(seq)
+            out.push_u32_be(width)
+            out.push_u32_be(height)
+            out.push_byte(codec)
+            out.push_bytes(data)
+        }
+        .ViewerCount { count } => {
+            push_header(mut out, TAG_VIEWER_COUNT, 4)
+            out.push_u32_be(count)
+        }
+        .StopShare => push_header(mut out, TAG_STOP_SHARE, 0)
+        .Error { code, message } => {
+            push_header(mut out, TAG_ERROR, 1 + message.len())
+            out.push_byte(code)
+            out.push_str(message)
+        }
+        .Ping { nonce } => {
+            push_header(mut out, TAG_PING, 8)
+            out.push_u64_be(nonce)
+        }
+        .Pong { nonce } => {
+            push_header(mut out, TAG_PONG, 8)
+            out.push_u64_be(nonce)
+        }
+    }
+}
+
+/// Encodes a message into a freshly allocated Bytes buffer.
+pub fn encode_bytes(msg: Message) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode(msg, mut out)
+    out
+}
+
+/// Encodes a raw frame packet directly from a byte slice without wrapping in Message.
+pub fn encode_frame_raw(seq: u64, width: u32, height: u32, codec: u8, data: [u8], mut out: std.bytes.Bytes) {
+    push_header(mut out, TAG_FRAME, FRAME_META_LEN + data.len())
+    out.push_u64_be(seq)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_byte(codec)
+    out.push_bytes(data)
+}
+
+/// Attempts to decode one complete framed message from the prefix of `buf`.
+pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
+    if buf.len() < HEADER_LEN {
+        return .NeedMore
+    }
+    if buf[0] != MAGIC_0 || buf[1] != MAGIC_1 {
+        fail .BadMagic
+    }
+    let tag = buf[2]
+    let payload_len = read_u32_be(buf, 4).to_u64()
+    if payload_len > MAX_PAYLOAD_LEN {
+        fail .PayloadTooLarge { len: payload_len }
+    }
+    let total = HEADER_LEN + payload_len
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let payload = buf[HEADER_LEN..total]
+    let msg: Message = match tag {
+        TAG_HELLO_HOST => .HelloHost
+        TAG_ROOM_CREATED => {
+            let code = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .RoomCreated { code }
+        }
+        TAG_JOIN_ROOM => {
+            let code = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .JoinRoom { code }
+        }
+        TAG_JOINED => {
+            if payload.len() < 4 {
+                fail .TruncatedPayload
+            }
+            let viewers = read_u32_be(payload, 0)
+            let code = std.text.from_utf8_slice(payload[4..]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .Joined { code, viewers }
+        }
+        TAG_FRAME => {
+            if payload.len() < FRAME_META_LEN {
+                fail .TruncatedPayload
+            }
+            let seq = read_u64_be(payload, 0)
+            let width = read_u32_be(payload, 8)
+            let height = read_u32_be(payload, 12)
+            let codec = payload[16]
+            let data_slice = payload[FRAME_META_LEN..]
+            let tmp = std.bytes.Bytes.with_capacity(data_slice.len())
+            tmp.push_bytes(data_slice)
+            let data = std.bytes.Bytes.into_vec(move tmp)
+            .Frame { seq, width, height, codec, data }
+        }
+        TAG_VIEWER_COUNT => {
+            if payload.len() < 4 {
+                fail .TruncatedPayload
+            }
+            .ViewerCount { count: read_u32_be(payload, 0) }
+        }
+        TAG_STOP_SHARE => .StopShare
+        TAG_ERROR => {
+            if payload.len() < 1 {
+                fail .TruncatedPayload
+            }
+            let code = payload[0]
+            let message = std.text.from_utf8_slice(payload[1..]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .Error { code, message }
+        }
+        TAG_PING => {
+            if payload.len() < 8 {
+                fail .TruncatedPayload
+            }
+            .Ping { nonce: read_u64_be(payload, 0) }
+        }
+        TAG_PONG => {
+            if payload.len() < 8 {
+                fail .TruncatedPayload
+            }
+            .Pong { nonce: read_u64_be(payload, 0) }
+        }
+        _ => fail .UnknownTag { tag }
+    }
+    .Ready { msg, consumed: total }
+}

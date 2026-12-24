@@ -1,0 +1,647 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum FrameFormat {
+    Rgba
+    Yuv420
+}
+
+pub enum WorkerCmd {
+    StartShare { server_addr: str, quality: u8, target_fps: u8, target: CaptureTarget, disp: DisplayEnv }
+    StartWatch { server_addr: str, code: str }
+    Shutdown
+}
+
+pub enum WorkerEvent {
+    Connecting { message: str }
+    ShareStarted { code: str }
+    WatchJoined { code: str, viewers: u32 }
+    ViewerCountUpdated { count: u32 }
+    FrameSent { seq: u64, width: u32, height: u32, payload_bytes: u64 }
+    FrameReady { seq: u64, width: u32, height: u32, payload_bytes: u64, format: FrameFormat, data: Vec<u8> }
+    SessionEnded { message: str, is_error: bool }
+}
+
+priv fn push_event(ev_sink: std.sync.Sink<WorkerEvent>, move ev: WorkerEvent) {
+    let _ = ev_sink.try_send(move ev)
+}
+
+priv fn take_frame_buf(recycle_ch: std.sync.Channel<Vec<u8>>, fallback_cap: u64) -> Vec<u8> {
+    match recycle_ch.try_recv() {
+        .Ok(buf) => buf
+        .Err(_) => Vec.with_capacity<u8>(fallback_cap)
+    }
+}
+
+priv fn write_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, stop_flag: view Shared<Atomic<bool>>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let total = data.len()
+    loop (sent: u64 = 0) {
+        if sent >= total {
+            return true
+        }
+        if stop_flag.with({ a => a.load(.Acquire) }) {
+            return false
+        }
+        let res = try std.sys.Net.send_from(fd, data, sent)
+        match move res {
+            .Ok(n) => {
+                if n == 0 {
+                    return false
+                }
+                continue(sent + n)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    let slept = try std.tasks.sleep(std.time.millis(1))
+                    if slept.is_err() {
+                        return false
+                    }
+                    continue(sent)
+                }
+                return false
+            }
+        }
+    }
+}
+
+priv fn poll_host_server_messages(
+    fd: std.os.Fd,
+    mut reader: protocol.ConnReader,
+    mut tx: std.bytes.Bytes,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let msg_opt: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
+        match move msg_opt {
+            .Some(.Some(.ViewerCount { count })) => {
+                push_event(ev_sink, .ViewerCountUpdated { count })
+            }
+            .Some(.Some(.Ping { nonce })) => {
+                tx.clear()
+                protocol.encode(.Pong { nonce }, mut tx)
+                if !write_all_nb(fd, tx, stop_flag) {
+                    return .Some("Conexao perdida com o servidor")
+                }
+            }
+            .Some(.Some(.Error { message, .. })) => {
+                return .Some(message)
+            }
+            .Some(.Some(_)) => ()
+            .Some(.None) => return .None
+            .None => return .Some("Conexao perdida com o servidor")
+        }
+    }
+}
+
+priv fn compact_bytes(mut buf: std.bytes.Bytes, drop: u64) {
+    if drop == 0 {
+        return
+    }
+    let len = buf.len()
+    if drop >= len {
+        buf.clear()
+        return
+    }
+    let rem = len - drop
+    buf.copy_within(0, drop, rem)
+    buf.truncate(rem)
+}
+
+/// Primary zero-ffmpeg GPU H.264 Annex-B streaming loop!
+/// Sends every Access Unit directly to the Blood relay server with zero CPU transcode and
+/// decodes a local preview ONLY when `preview_flag` is enabled by the user.
+priv fn h264_share_loop(
+    fd: std.os.Fd,
+    mut reader: protocol.ConnReader,
+    mut tx: std.bytes.Bytes,
+    quality: u8,
+    target_fps: u8,
+    target: CaptureTarget,
+    disp: DisplayEnv,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { Av, MemCpy, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let cmd = build_h264_stream_command(quality, target_fps, target, disp.wayland, disp.x11)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    let child = match move child_res {
+        .Ok(c) => c
+        .Err(_) => return false
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let stream_buf = std.bytes.Bytes.with_capacity(524288)
+    let splitter = H264Splitter.new()
+    let preview_dec = H264Decoder.empty()
+    defer preview_dec.close()
+
+    let seq: u64 = 0
+    let idle_reads: u64 = 0
+    let known_w: u32 = 0
+    let known_h: u32 = 0
+    let is_portal = target is .Portal
+    let max_startup_idle: u64 = if is_portal { 1500 } else { 175 }
+    let preview_synced = false
+
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            return true
+        }
+
+        if poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag) is .Some(err_msg) {
+            push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
+            return true
+        }
+
+        let got_res = try child.read_stdout_within(mut stream_buf, 20_000_000)
+        match move got_res {
+            .Ok(n) => {
+                if n == 0 {
+                    if is_portal && seq == 0 {
+                        push_event(ev_sink, .SessionEnded { message: "selecao de janela cancelada no portal", is_error: false })
+                        return true
+                    }
+                    return seq > 0
+                }
+                idle_reads = 0
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut || e.kind is .WouldBlock {
+                    let exited = try child.try_wait()
+                    if exited is .Ok(.Some(_)) {
+                        if is_portal && seq == 0 {
+                            push_event(ev_sink, .SessionEnded { message: "selecao de janela cancelada no portal", is_error: false })
+                            return true
+                        }
+                        return seq > 0
+                    }
+                    idle_reads += 1
+                    if seq == 0 && idle_reads > max_startup_idle {
+                        if is_portal {
+                            push_event(ev_sink, .SessionEnded { message: "tempo limite aguardando escolha da janela", is_error: true })
+                            return true
+                        }
+                        return false
+                    }
+                    continue
+                }
+                return seq > 0
+            }
+        }
+
+        // Extract and send every complete Annex-B Access Unit in order.
+        loop {
+            let step = splitter.extract_unit(stream_buf)
+            match move step {
+                .NeedMore { discard_prefix } => {
+                    if discard_prefix > 0 {
+                        compact_bytes(mut stream_buf, discard_prefix)
+                    }
+                    break
+                }
+                .Unit { data, is_key, consumed } => {
+                    compact_bytes(mut stream_buf, consumed)
+                    seq += 1
+                    let payload_len = data.len()
+                    let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
+
+                    tx.clear()
+                    protocol.encode_frame_raw(seq, known_w, known_h, codec, data, mut tx)
+                    if !write_all_nb(fd, tx, stop_flag) {
+                        push_event(ev_sink, .SessionEnded { message: "Conexao perdida ao enviar quadro", is_error: true })
+                        return true
+                    }
+
+                    // Decode on host ONLY on frame #1 (to learn exact dims) or when local preview is ON!
+                    let want_preview = preview_flag.with({ a => a.load(.Acquire) })
+                    if !want_preview {
+                        preview_synced = false
+                    }
+                    let should_decode = (known_w == 0 && is_key) || (want_preview && (preview_synced || is_key))
+                    if should_decode {
+                        if !preview_dec.is_open() {
+                            if H264Decoder.open() is .Some(opened) {
+                                preview_dec = opened
+                            }
+                        }
+                        if preview_dec.is_open() {
+                            let yuv = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
+                            let dec_opt = preview_dec.decode_yuv420(data, mut yuv)
+                            if dec_opt is .Some((dw, dh)) {
+                                known_w = dw
+                                known_h = dh
+                                if want_preview {
+                                    preview_synced = true
+                                    push_event(ev_sink, .FrameReady {
+                                        seq
+                                        width: dw
+                                        height: dh
+                                        payload_bytes: payload_len
+                                        format: .Yuv420
+                                        data: move yuv
+                                    })
+                                    continue
+                                }
+                            }
+                        }
+                    }
+
+                    push_event(ev_sink, .FrameSent {
+                        seq
+                        width: known_w
+                        height: known_h
+                        payload_bytes: payload_len
+                    })
+                }
+            }
+        }
+
+        if stream_buf.len() > MAX_CAPTURE_BYTES {
+            stream_buf.clear()
+        }
+    }
+}
+
+priv fn send_fallback_jpeg(
+    fd: std.os.Fd,
+    seq: u64,
+    jpeg: [u8],
+    want_preview: bool,
+    mut tx: std.bytes.Bytes,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let payload_len = jpeg.len()
+    let (w, h) = jpeg_dimensions(jpeg) ?? (0u32, 0u32)
+
+    tx.clear()
+    protocol.encode_frame_raw(seq, w, h, protocol.CODEC_JPEG, jpeg, mut tx)
+    if !write_all_nb(fd, tx, stop_flag) {
+        return false
+    }
+
+    if want_preview {
+        let rgba = take_frame_buf(recycle_ch, 1280 * 720 * 4)
+        let dec_res = try decode_jpeg_frame(jpeg, mut rgba)
+        if dec_res is .Ok((dw, dh)) {
+            push_event(ev_sink, .FrameReady {
+                seq
+                width: dw
+                height: dh
+                payload_bytes: payload_len
+                format: .Rgba
+                data: move rgba
+            })
+            return true
+        }
+    }
+
+    push_event(ev_sink, .FrameSent {
+        seq
+        width: w
+        height: h
+        payload_bytes: payload_len
+    })
+    true
+}
+
+priv fn run_share_session(
+    server_addr: str,
+    quality: u8,
+    target_fps: u8,
+    target: CaptureTarget,
+    disp: DisplayEnv,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
+
+    let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
+    let .Some(addr) = addr_opt else {
+        push_event(ev_sink, .SessionEnded { message: "endereco do servidor invalido: $server_addr", is_error: true })
+        return
+    }
+
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => {
+            push_event(ev_sink, .SessionEnded { message: "nao foi possivel conectar em $server_addr", is_error: true })
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let tx = std.bytes.Bytes.with_capacity(262144)
+    let reader = protocol.ConnReader.new()
+
+    if (try protocol.send_message(fd, .HelloHost, mut tx)).is_err() {
+        push_event(ev_sink, .SessionEnded { message: "falha ao registrar sala no servidor", is_error: true })
+        return
+    }
+
+    let first_opt: Option<protocol.Message> = try reader.read_message(fd)
+    let .Some(first) = first_opt else {
+        push_event(ev_sink, .SessionEnded { message: "servidor fechou a conexao inesperadamente", is_error: true })
+        return
+    }
+    let code = match move first {
+        .RoomCreated { code } => code
+        .Error { message, .. } => {
+            push_event(ev_sink, .SessionEnded { message, is_error: true })
+            return
+        }
+        _ => {
+            push_event(ev_sink, .SessionEnded { message: "resposta inesperada do servidor", is_error: true })
+            return
+        }
+    }
+
+    push_event(ev_sink, .ShareStarted { code: code.clone() })
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    // Primary direct GPU H.264 streaming pipeline (zero ffmpeg, ~2% CPU!).
+    let streamed = h264_share_loop(fd, mut reader, mut tx, quality, target_fps, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+    if streamed {
+        if stop_flag.with({ a => a.load(.Acquire) }) {
+            tx.clear()
+            protocol.encode(.StopShare, mut tx)
+            let _ = try std.sys.Net.send_from(fd, tx, 0)
+            push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+        }
+        return
+    }
+
+    // Fallback one-shot JPEG capture loop (grim on Wayland / ffmpeg on X11).
+    let seq: u64 = 0
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            break
+        }
+
+        if poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag) is .Some(err_msg) {
+            push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
+            return
+        }
+
+        let cap_res = try capture_screen_jpeg(quality, target, disp)
+        let jpeg = match move cap_res {
+            .Ok(bytes) => bytes
+            .Err(err) => {
+                push_event(ev_sink, .SessionEnded { message: err.message, is_error: true })
+                return
+            }
+        }
+
+        if stop_flag.with({ a => a.load(.Acquire) }) {
+            break
+        }
+
+        seq += 1
+        let want_preview = preview_flag.with({ a => a.load(.Acquire) })
+        if !send_fallback_jpeg(fd, seq, jpeg, want_preview, mut tx, ev_sink, recycle_ch, stop_flag) {
+            push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+            return
+        }
+    }
+
+    tx.clear()
+    protocol.encode(.StopShare, mut tx)
+    let _ = try std.sys.Net.send_from(fd, tx, 0)
+    push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+}
+
+priv fn run_watch_session(
+    server_addr: str,
+    raw_code: str,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.tasks.Tasks } {
+    let norm_res = try protocol.normalize_code(raw_code)
+    let code = match move norm_res {
+        .Ok(c) => c
+        .Err(_) => {
+            push_event(ev_sink, .SessionEnded { message: "codigo invalido: digite 6 letras/numeros", is_error: true })
+            return
+        }
+    }
+
+    push_event(ev_sink, .Connecting { message: "conectando a sala ${protocol.format_code(code)}..." })
+
+    let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
+    let .Some(addr) = addr_opt else {
+        push_event(ev_sink, .SessionEnded { message: "endereco do servidor invalido: $server_addr", is_error: true })
+        return
+    }
+
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => {
+            push_event(ev_sink, .SessionEnded { message: "nao foi possivel conectar em $server_addr", is_error: true })
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let tx = std.bytes.Bytes.with_capacity(256)
+    let reader = protocol.ConnReader.new()
+
+    if (try protocol.send_message(fd, .JoinRoom { code: code.clone() }, mut tx)).is_err() {
+        push_event(ev_sink, .SessionEnded { message: "falha ao entrar na sala", is_error: true })
+        return
+    }
+
+    let first_opt: Option<protocol.Message> = try reader.read_message(fd)
+    let .Some(first) = first_opt else {
+        push_event(ev_sink, .SessionEnded { message: "servidor fechou a conexao", is_error: true })
+        return
+    }
+    match move first {
+        .Joined { code: joined_code, viewers } => {
+            push_event(ev_sink, .WatchJoined { code: joined_code, viewers })
+        }
+        .Error { message, .. } => {
+            push_event(ev_sink, .SessionEnded { message, is_error: true })
+            return
+        }
+        _ => {
+            push_event(ev_sink, .SessionEnded { message: "resposta inesperada do servidor", is_error: true })
+            return
+        }
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let h264_dec = H264Decoder.empty()
+    defer h264_dec.close()
+    let h264_got_key = false
+
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            push_event(ev_sink, .SessionEnded { message: "voce saiu da transmissao", is_error: false })
+            return
+        }
+
+        // Drain currently buffered messages:
+        // - For H.264: collect consecutive packets in order (resetting queue on new keyframe).
+        // - For JPEG/RGBA: keep only the latest frame.
+        let h264_batch = Vec.new<(u64, u8, Vec<u8>)>()
+        let latest_jpeg: Option<(u64, u32, u32, u8, Vec<u8>)> = .None
+        loop {
+            let msg_opt: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
+            match move msg_opt {
+                .Some(.Some(.Frame { seq, width, height, codec, data })) => {
+                    if codec == protocol.CODEC_H264_KEY {
+                        h264_batch.clear()
+                        h264_batch.push((seq, codec, move data))
+                    } else if codec == protocol.CODEC_H264_DELTA {
+                        h264_batch.push((seq, codec, move data))
+                    } else {
+                        latest_jpeg = .Some((seq, width, height, codec, move data))
+                    }
+                }
+                .Some(.Some(.ViewerCount { count })) => {
+                    push_event(ev_sink, .ViewerCountUpdated { count })
+                }
+                .Some(.Some(.Ping { nonce })) => {
+                    tx.clear()
+                    protocol.encode(.Pong { nonce }, mut tx)
+                    let _ = write_all_nb(fd, tx, stop_flag)
+                }
+                .Some(.Some(.StopShare)) => {
+                    push_event(ev_sink, .SessionEnded { message: "transmissao encerrada pelo apresentador", is_error: false })
+                    return
+                }
+                .Some(.Some(.Error { message, .. })) => {
+                    push_event(ev_sink, .SessionEnded { message, is_error: true })
+                    return
+                }
+                .Some(.Some(_)) => ()
+                .Some(.None) => break
+                .None => {
+                    push_event(ev_sink, .SessionEnded { message: "conexao encerrada pelo servidor", is_error: true })
+                    return
+                }
+            }
+        }
+
+        let handled_any = false
+        if !h264_batch.is_empty() {
+            handled_any = true
+            if !h264_dec.is_open() {
+                if H264Decoder.open() is .Some(opened) {
+                    h264_dec = opened
+                }
+            }
+            if h264_dec.is_open() {
+                let yuv = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
+                let last_dims: Option<(u64, u32, u32, u64)> = .None
+                for item in h264_batch {
+                    let (seq, codec, pkt_bytes) = item
+                    if codec == protocol.CODEC_H264_KEY {
+                        h264_got_key = true
+                    }
+                    if !h264_got_key {
+                        continue
+                    }
+                    let plen = pkt_bytes.len()
+                    if h264_dec.decode_yuv420(pkt_bytes, mut yuv) is .Some((dw, dh)) {
+                        last_dims = .Some((seq, dw, dh, plen))
+                    }
+                }
+                if last_dims is .Some((seq, dw, dh, plen)) {
+                    push_event(ev_sink, .FrameReady {
+                        seq
+                        width: dw
+                        height: dh
+                        payload_bytes: plen
+                        format: .Yuv420
+                        data: move yuv
+                    })
+                }
+            }
+        } else if latest_jpeg is .Some((seq, width, height, codec, data)) {
+            handled_any = true
+            let payload_bytes = data.len()
+            if codec == protocol.CODEC_JPEG {
+                let rgba = take_frame_buf(recycle_ch, 1280 * 720 * 4)
+                let dec_res = try decode_jpeg_frame(data, mut rgba)
+                if dec_res is .Ok((dw, dh)) {
+                    push_event(ev_sink, .FrameReady {
+                        seq
+                        width: dw
+                        height: dh
+                        payload_bytes
+                        format: .Rgba
+                        data: move rgba
+                    })
+                }
+            } else if codec == protocol.CODEC_RGBA {
+                push_event(ev_sink, .FrameReady {
+                    seq
+                    width
+                    height
+                    payload_bytes
+                    format: .Rgba
+                    data: move data
+                })
+            }
+        }
+
+        if !handled_any {
+            let slept = try std.tasks.sleep(std.time.millis(1))
+            if slept.is_err() {
+                return
+            }
+        }
+    }
+}
+
+/// Main background worker loop receiving session start/stop commands from the UI thread.
+pub fn run_worker(
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    move ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    move preview_flag: Shared<Atomic<bool>>,
+    move stop_flag: Shared<Atomic<bool>>
+) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    defer std.sync.Sink.release(move ev_sink)
+    defer Shared.release_atomic(move preview_flag)
+    defer Shared.release_atomic(move stop_flag)
+
+    loop {
+        let cmd_res = try cmd_ch.recv()
+        let cmd = match move cmd_res {
+            .Ok(c) => c
+            .Err(_) => break
+        }
+        match move cmd {
+            .Shutdown => break
+            .StartShare { server_addr, quality, target_fps, target, disp } => {
+                stop_flag.with({ a => a.store(false, .Release) })
+                run_share_session(server_addr, quality, target_fps, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+            }
+            .StartWatch { server_addr, code } => {
+                stop_flag.with({ a => a.store(false, .Release) })
+                run_watch_session(server_addr, code, ev_sink, recycle_ch, stop_flag)
+            }
+        }
+    }
+}

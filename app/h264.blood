@@ -1,0 +1,333 @@
+namespace app
+
+pub const AV_CODEC_ID_H264: i32 = 27
+pub const AV_PIX_FMT_YUV420P: i32 = 0
+pub const AV_PIX_FMT_YUVJ420P: i32 = 12
+pub const AV_CODEC_FLAG_LOW_DELAY: i32 = 0x80000
+pub const FF_THREAD_SLICE: i32 = 2
+pub const AV_LOG_QUIET: i32 = -8
+
+// Verified ABI offsets on Linux x86_64 libavcodec 63 / libavutil 61.
+priv const AV_OFF_CTX_FLAGS: u64 = 64
+priv const AV_OFF_CTX_THREAD_COUNT: u64 = 656
+priv const AV_OFF_CTX_THREAD_TYPE: u64 = 660
+priv const AV_OFF_PKT_DATA: u64 = 24
+priv const AV_OFF_FRAME_DATA: u64 = 0
+priv const AV_OFF_FRAME_LINESIZE: u64 = 64
+priv const AV_OFF_FRAME_WIDTH: u64 = 104
+priv const AV_OFF_FRAME_HEIGHT: u64 = 108
+priv const AV_OFF_FRAME_FORMAT: u64 = 116
+
+shareable extern service MemCpy {
+    fn copy_from(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+    fn copy_to(dst: u64, @ptr src: [u8], len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+}
+
+shareable extern service Av {
+    fn log_set_level(level: i32) = "av_log_set_level"
+    fn find_decoder(codec_id: i32) -> u64 = "avcodec_find_decoder"
+    fn alloc_context(codec: u64) -> u64 = "avcodec_alloc_context3"
+    fn free_context(mut ctx: u64) = "avcodec_free_context"
+    fn open2(ctx: u64, codec: u64, opts: u64) -> i32 = "avcodec_open2"
+    fn send_packet(ctx: u64, pkt: u64) -> i32 = "avcodec_send_packet"
+    fn receive_frame(ctx: u64, frame: u64) -> i32 = "avcodec_receive_frame"
+    fn packet_alloc() -> u64 = "av_packet_alloc"
+    fn packet_free(mut pkt: u64) = "av_packet_free"
+    fn new_packet(pkt: u64, size: i32) -> i32 = "av_new_packet"
+    fn packet_unref(pkt: u64) = "av_packet_unref"
+    fn frame_alloc() -> u64 = "av_frame_alloc"
+    fn frame_free(mut frame: u64) = "av_frame_free"
+    fn frame_unref(frame: u64) = "av_frame_unref"
+}
+
+priv fn av_read_u64(addr: u64) -> u64 needs { MemCpy } {
+    let b: [u8; 8] = [0; 8]
+    let _ = MemCpy.copy_from(mut b, addr, std.ffi.CSize.from_u64(8))
+    let lo = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+    let hi = b[4].to_u64() | (b[5].to_u64() << 8) | (b[6].to_u64() << 16) | (b[7].to_u64() << 24)
+    lo | (hi << 32)
+}
+
+priv fn av_read_i32(addr: u64) -> i32 needs { MemCpy } {
+    let b: [u8; 4] = [0; 4]
+    let _ = MemCpy.copy_from(mut b, addr, std.ffi.CSize.from_u64(4))
+    let v = b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+    v.to_i32()
+}
+
+priv fn av_write_i32(addr: u64, val: i32) needs { MemCpy } {
+    let u = val.to_u32()
+    let b: [u8; 4] = [
+        (u & 0xff).to_u8(),
+        ((u >> 8) & 0xff).to_u8(),
+        ((u >> 16) & 0xff).to_u8(),
+        ((u >> 24) & 0xff).to_u8()
+    ]
+    let _ = MemCpy.copy_to(addr, b, std.ffi.CSize.from_u64(4))
+}
+
+/// Low-latency libavcodec H.264 decoder outputting planar YUV420P directly for GPU upload.
+pub struct H264Decoder {
+    ctx: u64 = 0
+    pkt: u64 = 0
+    frame: u64 = 0
+}
+
+pub fn H264Decoder.empty() -> H264Decoder {
+    H264Decoder {}
+}
+
+pub fn H264Decoder.is_open(dec: H264Decoder) -> bool {
+    dec.ctx != 0
+}
+
+pub fn H264Decoder.open() -> Option<H264Decoder> needs { Av, MemCpy } {
+    Av.log_set_level(AV_LOG_QUIET)
+    let codec = Av.find_decoder(AV_CODEC_ID_H264)
+    if codec == 0 {
+        return .None
+    }
+    let ctx = Av.alloc_context(codec)
+    if ctx == 0 {
+        return .None
+    }
+    // Low-delay slice threading: parallel decode with zero frame-reordering latency.
+    let cur_flags = av_read_i32(ctx + AV_OFF_CTX_FLAGS)
+    av_write_i32(ctx + AV_OFF_CTX_FLAGS, cur_flags | AV_CODEC_FLAG_LOW_DELAY)
+    av_write_i32(ctx + AV_OFF_CTX_THREAD_COUNT, 4)
+    av_write_i32(ctx + AV_OFF_CTX_THREAD_TYPE, FF_THREAD_SLICE)
+
+    if Av.open2(ctx, codec, 0) < 0 {
+        Av.free_context(mut ctx)
+        return .None
+    }
+
+    let pkt = Av.packet_alloc()
+    let frame = Av.frame_alloc()
+    if pkt == 0 || frame == 0 {
+        if frame != 0 { Av.frame_free(mut frame) }
+        if pkt != 0 { Av.packet_free(mut pkt) }
+        Av.free_context(mut ctx)
+        return .None
+    }
+
+    .Some(H264Decoder { ctx, pkt, frame })
+}
+
+pub fn H264Decoder.close(mut dec: H264Decoder) needs { Av } {
+    if dec.frame != 0 {
+        Av.frame_free(mut dec.frame)
+    }
+    if dec.pkt != 0 {
+        Av.packet_free(mut dec.pkt)
+    }
+    if dec.ctx != 0 {
+        Av.free_context(mut dec.ctx)
+    }
+}
+
+priv fn copy_plane(
+    src_ptr: u64,
+    src_stride: u64,
+    row_w: u64,
+    rows: u64,
+    mut dst: Vec<u8>,
+    dst_offset: u64
+) needs { MemCpy } {
+    if src_stride == row_w {
+        let total = row_w * rows
+        let slice = dst.slice_mut(dst_offset, dst_offset + total)
+        let _ = MemCpy.copy_from(mut slice, src_ptr, std.ffi.CSize.from_u64(total))
+        return
+    }
+    for r in 0..rows {
+        let s = src_ptr + r * src_stride
+        let d = dst_offset + r * row_w
+        let slice = dst.slice_mut(d, d + row_w)
+        let _ = MemCpy.copy_from(mut slice, s, std.ffi.CSize.from_u64(row_w))
+    }
+}
+
+/// Decodes one Annex-B H.264 Access Unit into packed YUV420P planes inside `out`
+/// (`[Y: w*h][U: (w/2)*(h/2)][V: (w/2)*(h/2)]`) and returns `(width, height)`.
+pub fn H264Decoder.decode_yuv420(mut dec: H264Decoder, annexb: [u8], mut out: Vec<u8>) -> Option<(u32, u32)> needs { Av, MemCpy } {
+    if dec.ctx == 0 || annexb.is_empty() {
+        return .None
+    }
+    let sz = annexb.len()
+    if Av.new_packet(dec.pkt, sz.to_i32()) < 0 {
+        return .None
+    }
+    let pkt_data = av_read_u64(dec.pkt + AV_OFF_PKT_DATA)
+    if pkt_data == 0 {
+        Av.packet_unref(dec.pkt)
+        return .None
+    }
+    let _ = MemCpy.copy_to(pkt_data, annexb, std.ffi.CSize.from_u64(sz))
+    let send_rc = Av.send_packet(dec.ctx, dec.pkt)
+    Av.packet_unref(dec.pkt)
+    if send_rc < 0 {
+        return .None
+    }
+
+    let got_dims: Option<(u32, u32)> = .None
+    loop {
+        let rc = Av.receive_frame(dec.ctx, dec.frame)
+        if rc < 0 {
+            break
+        }
+        let w = av_read_i32(dec.frame + AV_OFF_FRAME_WIDTH)
+        let h = av_read_i32(dec.frame + AV_OFF_FRAME_HEIGHT)
+        let fmt = av_read_i32(dec.frame + AV_OFF_FRAME_FORMAT)
+        if w > 0 && h > 0 && (w % 2) == 0 && (h % 2) == 0 && (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P) {
+            let wu = w.to_u64()
+            let hu = h.to_u64()
+            let y_size = wu * hu
+            let uv_w = wu / 2
+            let uv_h = hu / 2
+            let uv_size = uv_w * uv_h
+            let total = y_size + uv_size * 2
+
+            let y_ptr = av_read_u64(dec.frame + AV_OFF_FRAME_DATA)
+            let u_ptr = av_read_u64(dec.frame + AV_OFF_FRAME_DATA + 8)
+            let v_ptr = av_read_u64(dec.frame + AV_OFF_FRAME_DATA + 16)
+            let y_stride_i = av_read_i32(dec.frame + AV_OFF_FRAME_LINESIZE)
+            let u_stride_i = av_read_i32(dec.frame + AV_OFF_FRAME_LINESIZE + 4)
+            let v_stride_i = av_read_i32(dec.frame + AV_OFF_FRAME_LINESIZE + 8)
+
+            if y_ptr != 0 && u_ptr != 0 && v_ptr != 0 && y_stride_i >= w && u_stride_i >= (w / 2) && v_stride_i >= (w / 2) {
+                if out.len() != total {
+                    out.clear()
+                    out.resize_u8(total, 0)
+                }
+                copy_plane(y_ptr, y_stride_i.to_u64(), wu, hu, mut out, 0)
+                copy_plane(u_ptr, u_stride_i.to_u64(), uv_w, uv_h, mut out, y_size)
+                copy_plane(v_ptr, v_stride_i.to_u64(), uv_w, uv_h, mut out, y_size + uv_size)
+                got_dims = .Some((w.to_u32(), h.to_u32()))
+            }
+        }
+        Av.frame_unref(dec.frame)
+    }
+    got_dims
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood H.264 Annex-B Access Unit splitter (zero FFI, unit tested)
+// ---------------------------------------------------------------------------
+
+pub struct H264Splitter {
+    pub sps: Vec<u8> = []
+    pub pps: Vec<u8> = []
+}
+
+pub fn H264Splitter.new() -> H264Splitter {
+    H264Splitter {}
+}
+
+pub enum H264Step {
+    NeedMore { discard_prefix: u64 }
+    Unit { data: Vec<u8>, is_key: bool, consumed: u64 }
+}
+
+/// Finds the next Annex-B start code (`00 00 01` or `00 00 00 01`) starting at or after `from`.
+/// Returns `Option<(pos, start_code_len)>`.
+priv fn find_start_code(buf: [u8], from: u64) -> Option<(u64, u64)> {
+    let len = buf.len()
+    if len < 4 || from + 3 > len {
+        return .None
+    }
+    let i = from
+    while i + 3 <= len {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return .Some((i, 3))
+            }
+            if i + 4 <= len && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return .Some((i, 4))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extracts one complete Annex-B Access Unit (1 video frame) from `buf`, caching SPS/PPS
+/// so every IDR keyframe emitted is self-contained for late-joining viewers.
+pub fn H264Splitter.extract_unit(mut sp: H264Splitter, buf: [u8]) -> H264Step {
+    let len = buf.len()
+    if len < 5 {
+        return .NeedMore { discard_prefix: 0 }
+    }
+    let first_opt = find_start_code(buf, 0)
+    let .Some((first_pos, first_sc)) = first_opt else {
+        let drop: u64 = if len > 3 { len - 3 } else { 0 }
+        return .NeedMore { discard_prefix: drop }
+    }
+
+    let cur_pos = first_pos
+    let cur_sc = first_sc
+    let has_vcl = false
+    let is_key = false
+    let has_sps = false
+    let has_pps = false
+    let au = std.bytes.Bytes.with_capacity(32768)
+
+    loop {
+        let nal_hdr_pos = cur_pos + cur_sc
+        if nal_hdr_pos >= len {
+            return .NeedMore { discard_prefix: first_pos }
+        }
+        let nal_type = buf[nal_hdr_pos] & 0x1f
+
+        // If we already collected a VCL slice (1 or 5), a new picture-starting NAL ends this AU!
+        let starts_new_au = nal_type == 1 || nal_type == 5 || nal_type == 6 || nal_type == 7 || nal_type == 8 || nal_type == 9
+        if has_vcl && starts_new_au {
+            let final_buf = std.bytes.Bytes.with_capacity(au.len() + sp.sps.len() + sp.pps.len())
+            if is_key {
+                if !has_sps && !sp.sps.is_empty() {
+                    final_buf.push_bytes(sp.sps)
+                }
+                if !has_pps && !sp.pps.is_empty() {
+                    final_buf.push_bytes(sp.pps)
+                }
+            }
+            final_buf.push_bytes(au)
+            return .Unit {
+                data: std.bytes.Bytes.into_vec(move final_buf)
+                is_key
+                consumed: cur_pos
+            }
+        }
+
+        // Locate end of current NAL (next start code).
+        let next_opt = find_start_code(buf, nal_hdr_pos + 1)
+        let .Some((next_pos, next_sc)) = next_opt else {
+            return .NeedMore { discard_prefix: first_pos }
+        }
+
+        // Strip trailing filler data (NAL type 12) to save bandwidth.
+        if nal_type != 12 {
+            let nal_slice = buf[cur_pos..next_pos]
+            if nal_type == 7 {
+                let sps_b = std.bytes.Bytes.with_capacity(nal_slice.len())
+                sps_b.push_bytes(nal_slice)
+                sp.sps = std.bytes.Bytes.into_vec(move sps_b)
+                has_sps = true
+            } else if nal_type == 8 {
+                let pps_b = std.bytes.Bytes.with_capacity(nal_slice.len())
+                pps_b.push_bytes(nal_slice)
+                sp.pps = std.bytes.Bytes.into_vec(move pps_b)
+                has_pps = true
+            } else if nal_type == 5 {
+                has_vcl = true
+                is_key = true
+            } else if nal_type == 1 {
+                has_vcl = true
+            }
+            au.push_bytes(nal_slice)
+        }
+
+        cur_pos = next_pos
+        cur_sc = next_sc
+    }
+}

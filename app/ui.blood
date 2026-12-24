@@ -1,0 +1,775 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Share
+    Watch
+}
+
+@derive(Copy, Eq)
+pub enum SourceTab {
+    FullScreen
+    Window
+    Portal
+}
+
+@derive(Copy, Eq)
+pub enum AppMode {
+    Idle
+    Connecting
+    Sharing
+    Watching
+}
+
+@derive(Copy, Eq)
+pub enum FocusField {
+    None
+    Server
+    Code
+}
+
+pub const WIN_LIST_VISIBLE: u64 = 4
+pub const WIN_ROW_H: f32 = 28.0
+
+pub struct AppState {
+    pub tab: Tab = .Share
+    pub source_tab: SourceTab = .FullScreen
+    pub mode: AppMode = .Idle
+    pub focus: FocusField = .Code
+    pub server_input: str = protocol.DEFAULT_ADDR
+    pub code_input: str = ""
+    pub active_code: str = ""
+    pub active_source_label: str = "tela inteira"
+    pub quality: u8 = QUALITY_BALANCED
+    pub target_fps: u8 = FPS_60
+    pub viewers: u32 = 0
+    pub status_msg: str = "pronto para compartilhar ou assistir"
+    pub status_is_error: bool = false
+    pub copied_until_ns: u64 = 0
+    pub fullscreen: bool = false
+    pub host_preview: bool = false
+
+    // Window picker state
+    pub windows: Vec<WindowEntry> = []
+    pub selected_win: u64 = 0
+    pub win_scroll: u64 = 0
+
+    // Video texture & telemetry
+    pub tex: u64 = 0
+    pub tex_fmt: u32 = 0
+    pub tex_w: u32 = 0
+    pub tex_h: u32 = 0
+    pub has_frame: bool = false
+    pub last_payload_kb: u64 = 0
+    pub fps_window_start_ns: u64 = 0
+    pub fps_window_frames: u64 = 0
+    pub fps_tenths: u64 = 0
+
+    // Mouse state
+    pub mouse_x: f32 = 0.0
+    pub mouse_y: f32 = 0.0
+    pub win_w: f32 = 1120.0
+    pub win_h: f32 = 740.0
+}
+
+pub fn AppState.new(server_addr: str) -> AppState {
+    AppState {
+        server_input: server_addr.clone()
+    }
+}
+
+// blood-lang.org exact palette
+priv const COL_BG: Rgba = Rgba { r: 10, g: 10, b: 12 }
+priv const COL_BAR: Rgba = Rgba { r: 12, g: 12, b: 15 }
+priv const COL_BOX: Rgba = Rgba { r: 17, g: 17, b: 21 }
+priv const COL_BOX_HOVER: Rgba = Rgba { r: 23, g: 23, b: 28 }
+priv const COL_ROW_SEL: Rgba = Rgba { r: 26, g: 20, b: 24 }
+priv const COL_BORDER: Rgba = Rgba { r: 34, g: 34, b: 42 }
+priv const COL_HAIRLINE: Rgba = Rgba { r: 28, g: 28, b: 34 }
+priv const COL_BLOOD: Rgba = Rgba { r: 218, g: 56, b: 74 }
+priv const COL_BLOOD_BRIGHT: Rgba = Rgba { r: 236, g: 72, b: 90 }
+priv const COL_BLOOD_DIM: Rgba = Rgba { r: 168, g: 52, b: 64 }
+priv const COL_BLOOD_HATCH: Rgba = Rgba { r: 156, g: 32, b: 46 }
+priv const COL_TRACK: Rgba = Rgba { r: 24, g: 24, b: 29 }
+priv const COL_TRACK_HATCH: Rgba = Rgba { r: 42, g: 42, b: 50 }
+priv const COL_INK: Rgba = Rgba { r: 10, g: 10, b: 12 }
+priv const COL_TEXT: Rgba = Rgba { r: 224, g: 224, b: 230 }
+priv const COL_TEXT_BRIGHT: Rgba = Rgba { r: 244, g: 244, b: 248 }
+priv const COL_MUTED: Rgba = Rgba { r: 118, g: 118, b: 128 }
+priv const COL_DIM: Rgba = Rgba { r: 80, g: 80, b: 90 }
+priv const COL_VIDEO_BG: Rgba = Rgba { r: 6, g: 6, b: 8 }
+
+/// Geometry for clickable controls in the current frame.
+pub struct Layout {
+    pub col_x: f32
+    pub col_w: f32
+    pub hero_y: f32
+    pub tab_share: SdlFRect
+    pub tab_watch: SdlFRect
+    pub server_box: SdlFRect
+    pub code_box: SdlFRect
+    pub paste_btn: SdlFRect
+    pub src_screen: SdlFRect
+    pub src_window: SdlFRect
+    pub src_portal: SdlFRect
+    pub win_refresh: SdlFRect
+    pub win_list_box: SdlFRect
+    pub q_fast: SdlFRect
+    pub q_bal: SdlFRect
+    pub q_high: SdlFRect
+    pub q_native: SdlFRect
+    pub fps_30: SdlFRect
+    pub fps_60: SdlFRect
+    pub primary_btn: SdlFRect
+    pub copy_btn: SdlFRect
+    pub preview_btn: SdlFRect
+    pub stop_btn: SdlFRect
+    pub fullscreen_btn: SdlFRect
+    pub video_area: SdlFRect
+}
+
+priv fn zero_rect() -> SdlFRect {
+    SdlFRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> Layout {
+    let col_w: f32 = if w > 820.0 { 720.0 } else if w > 520.0 { w - 100.0 } else { w - 40.0 }
+    let col_x = (w - col_w) * 0.5
+    let hero_y: f32 = if h > 700.0 { 40.0 } else { 24.0 }
+
+    // Tabs row right below hero (matching AGENT | TERMINAL in blood-lang.org)
+    let tab_y = hero_y + 146.0
+    let tab_share = SdlFRect { x: col_x, y: tab_y, w: 126.0, h: 30.0 }
+    let tab_watch = SdlFRect { x: col_x + 144.0, y: tab_y, w: 92.0, h: 30.0 }
+
+    // Command-box style server address field
+    let server_box = SdlFRect { x: col_x, y: tab_y + 42.0, w: col_w, h: 42.0 }
+
+    // Watch mode: big command-box style code field with inline "colar" button
+    let code_box = SdlFRect { x: col_x, y: tab_y + 118.0, w: col_w, h: 58.0 }
+    let paste_btn = SdlFRect { x: col_x + col_w - 76.0, y: tab_y + 131.0, w: 64.0, h: 32.0 }
+
+    // Share mode: 2-column editorial rows matching REALLY FAST / METAPROGRAMMING
+    let right_x = col_x + 196.0
+    let src_y = tab_y + 102.0
+    let src_screen = SdlFRect { x: right_x, y: src_y, w: 112.0, h: 28.0 }
+    let src_window = SdlFRect { x: right_x + 128.0, y: src_y, w: 68.0, h: 28.0 }
+    let src_portal = SdlFRect { x: right_x + 212.0, y: src_y, w: 68.0, h: 28.0 }
+    let win_refresh = SdlFRect { x: col_x + col_w - 82.0, y: src_y, w: 82.0, h: 26.0 }
+
+    let list_h = WIN_LIST_VISIBLE.to_f32() * WIN_ROW_H
+    let win_list_box = if source_tab is .Window {
+        SdlFRect { x: right_x, y: src_y + 36.0, w: col_w - 196.0, h: list_h }
+    } else {
+        zero_rect()
+    }
+
+    let q_y: f32 = if source_tab is .Window { src_y + 36.0 + list_h + 18.0 } else { src_y + 76.0 }
+    let q_fast = SdlFRect { x: right_x, y: q_y, w: 72.0, h: 28.0 }
+    let q_bal = SdlFRect { x: right_x + 88.0, y: q_y, w: 64.0, h: 28.0 }
+    let q_high = SdlFRect { x: right_x + 168.0, y: q_y, w: 54.0, h: 28.0 }
+    let q_native = SdlFRect { x: right_x + 238.0, y: q_y, w: 74.0, h: 28.0 }
+
+    let fps_y = q_y + 72.0
+    let fps_30 = SdlFRect { x: right_x, y: fps_y, w: 72.0, h: 28.0 }
+    let fps_60 = SdlFRect { x: right_x + 88.0, y: fps_y, w: 72.0, h: 28.0 }
+
+    let primary_y = fps_y + 68.0
+    let primary_btn = SdlFRect { x: col_x, y: primary_y, w: 286.0, h: 42.0 }
+
+    // Active top bars (compact editorial strip)
+    let top_h: f32 = 58.0
+    let copy_btn = if mode is .Sharing {
+        SdlFRect { x: 430.0, y: 14.0, w: 82.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
+
+    let preview_btn = if mode is .Sharing {
+        SdlFRect { x: w - 216.0, y: 14.0, w: 106.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
+
+    let stop_btn = if mode is .Sharing {
+        SdlFRect { x: w - 102.0, y: 14.0, w: 82.0, h: 30.0 }
+    } else if mode is .Watching || mode is .Connecting {
+        SdlFRect { x: w - 96.0, y: 14.0, w: 76.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
+
+    let fullscreen_btn = if mode is .Watching {
+        SdlFRect { x: w - 224.0, y: 14.0, w: 118.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
+
+    let video_area = SdlFRect {
+        x: 16.0
+        y: top_h + 10.0
+        w: if w > 32.0 { w - 32.0 } else { 1.0 }
+        h: if h > top_h + 26.0 { h - top_h - 24.0 } else { 1.0 }
+    }
+
+    Layout {
+        col_x
+        col_w
+        hero_y
+        tab_share
+        tab_watch
+        server_box
+        code_box
+        paste_btn
+        src_screen
+        src_window
+        src_portal
+        win_refresh
+        win_list_box
+        q_fast
+        q_bal
+        q_high
+        q_native
+        fps_30
+        fps_60
+        primary_btn
+        copy_btn
+        preview_btn
+        stop_btn
+        fullscreen_btn
+        video_area
+    }
+}
+
+priv fn draw_droplet(ren: u64, tex: u64, x: f32, y: f32, w: f32, h: f32, c: Rgba) needs { Sdl } {
+    if tex == 0 {
+        fill_rect(ren, SdlFRect { x, y, w, h }, c)
+        return
+    }
+    let _ = Sdl.set_texture_color_mod(tex, c.r, c.g, c.b)
+    let _ = Sdl.set_texture_alpha_mod(tex, c.a)
+    let _ = Sdl.render_texture(ren, tex, 0, SdlFRect { x, y, w, h })
+}
+
+/// Draws a Blood-style red highlight pill with crisp black bold text (like STUPIDLY FAST / MEMORY-SAFE).
+priv fn draw_blood_tag(ren: u64, font: FontAtlas, x: f32, y: f32, label: str) -> f32 needs { Sdl } {
+    let tw = font.measure(label)
+    let pad_x: f32 = 6.0
+    let box_w = tw + pad_x * 2.0
+    let box_h: f32 = font.size_px + 6.0
+    fill_rect(ren, SdlFRect { x, y, w: box_w, h: box_h }, COL_BLOOD)
+    font.draw(ren, x + pad_x, y + 3.0, label, COL_INK)
+    x + box_w
+}
+
+/// Draws a minimal underline tab matching blood-lang.org's `AGENT | TERMINAL` and `GREP | TOOLS` tabs.
+priv fn draw_underline_tab(
+    ren: u64,
+    font_reg: FontAtlas,
+    font_bold: FontAtlas,
+    r: SdlFRect,
+    label: str,
+    selected: bool,
+    mx: f32,
+    my: f32
+) needs { Sdl } {
+    let hover = rect_contains(r, mx, my)
+    let col = if selected { COL_TEXT_BRIGHT } else if hover { COL_TEXT } else { COL_MUTED }
+    if selected {
+        font_bold.draw(ren, r.x, r.y + 4.0, label, col)
+        let tw = font_bold.measure(label)
+        fill_rect(ren, SdlFRect { x: r.x, y: r.y + r.h - 2.0, w: tw, h: 2.0 }, COL_BLOOD)
+    } else {
+        font_reg.draw(ren, r.x, r.y + 4.0, label, col)
+    }
+}
+
+/// Draws a diagonal-hatched progress bar matching the `REALLY FAST` benchmark bars on blood-lang.org!
+priv fn draw_hatched_bar(ren: u64, r: SdlFRect, ratio_in: f32) needs { Sdl } {
+    let ratio = if ratio_in < 0.0 { 0.0 } else if ratio_in > 1.0 { 1.0 } else { ratio_in }
+    fill_rect(ren, r, COL_TRACK)
+    let _ = Sdl.set_draw_color(ren, COL_TRACK_HATCH.r, COL_TRACK_HATCH.g, COL_TRACK_HATCH.b, 255)
+    let step: f32 = 6.0
+    let x = r.x - r.h
+    while x < r.x + r.w {
+        let x1 = if x < r.x { r.x } else { x }
+        let y1 = r.y + r.h - (x1 - x)
+        let top_x = x + r.h
+        let x2 = if top_x > r.x + r.w { r.x + r.w } else { top_x }
+        let y2 = r.y + (top_x - x2)
+        if x2 > x1 {
+            let _ = Sdl.render_line(ren, x1, y1, x2, y2)
+        }
+        x += step
+    }
+
+    let fw = r.w * ratio
+    if fw >= 2.0 {
+        fill_rect(ren, SdlFRect { x: r.x, y: r.y, w: fw, h: r.h }, COL_BLOOD)
+        let _ = Sdl.set_draw_color(ren, COL_BLOOD_HATCH.r, COL_BLOOD_HATCH.g, COL_BLOOD_HATCH.b, 255)
+        let fx = r.x - r.h
+        while fx < r.x + fw {
+            let x1 = if fx < r.x { r.x } else { fx }
+            let y1 = r.y + r.h - (x1 - fx)
+            let top_x = fx + r.h
+            let x2 = if top_x > r.x + fw { r.x + fw } else { top_x }
+            let y2 = r.y + (top_x - x2)
+            if x2 > x1 {
+                let _ = Sdl.render_line(ren, x1, y1, x2, y2)
+            }
+            fx += step
+        }
+    }
+}
+
+priv fn draw_action_button(ren: u64, font: FontAtlas, r: SdlFRect, label: str, primary: bool, mx: f32, my: f32) needs { Sdl } {
+    let hover = rect_contains(r, mx, my)
+    if primary {
+        let bg = if hover { COL_BLOOD_BRIGHT } else { COL_BLOOD }
+        fill_rect(ren, r, bg)
+        font.draw_centered(ren, r, label, COL_INK)
+    } else {
+        let bg = if hover { COL_BOX_HOVER } else { COL_BOX }
+        let border = if hover { COL_BLOOD_DIM } else { COL_BORDER }
+        draw_panel(ren, r, bg, border)
+        let fg = if hover { COL_TEXT_BRIGHT } else { COL_TEXT }
+        font.draw_centered(ren, r, label, fg)
+    }
+}
+
+priv fn draw_command_input(
+    ren: u64,
+    font_lbl: FontAtlas,
+    font_val: FontAtlas,
+    r: SdlFRect,
+    prefix: str,
+    value: str,
+    placeholder: str,
+    focused: bool
+) needs { Sdl } {
+    let border = if focused { COL_BLOOD } else { COL_BORDER }
+    draw_panel(ren, r, COL_BOX, border)
+
+    let vx = r.x + 16.0
+    if !prefix.is_empty() {
+        let py = r.y + (r.h - font_lbl.size_px) * 0.5 - 1.0
+        font_lbl.draw(ren, vx, py, prefix, COL_MUTED)
+        vx += font_lbl.measure(prefix) + 12.0
+    }
+
+    let ty = r.y + (r.h - font_val.size_px) * 0.5 - 1.0
+    if value.is_empty() {
+        font_val.draw(ren, vx, ty, placeholder, COL_DIM)
+    } else {
+        let val_col = if focused { COL_TEXT_BRIGHT } else { COL_BLOOD_BRIGHT }
+        font_val.draw(ren, vx, ty, value, val_col)
+    }
+    if focused {
+        let cx = vx + font_val.measure(value) + 2.0
+        if cx < r.x + r.w - 12.0 {
+            fill_rect(ren, SdlFRect { x: cx, y: r.y + 10.0, w: 2.0, h: r.h - 20.0 }, COL_BLOOD_BRIGHT)
+        }
+    }
+}
+
+priv fn draw_window_list(ren: u64, assets: UiAssets, r: SdlFRect, s: AppState) needs { Sdl } {
+    draw_panel(ren, r, COL_BOX, COL_BORDER)
+    if s.windows.is_empty() {
+        assets.mono_sm.draw_centered(ren, r, "nenhuma janela encontrada (tente atualizar ou use PORTAL)", COL_MUTED)
+        return
+    }
+    let total = s.windows.len()
+    let start = s.win_scroll
+    for row in 0..WIN_LIST_VISIBLE {
+        let idx = start + row
+        if idx >= total {
+            break
+        }
+        let win = s.windows[idx]
+        let row_rect = SdlFRect {
+            x: r.x + 1.0
+            y: r.y + row.to_f32() * WIN_ROW_H
+            w: r.w - 2.0
+            h: WIN_ROW_H
+        }
+        let selected = idx == s.selected_win
+        let hover = rect_contains(row_rect, s.mouse_x, s.mouse_y)
+        if selected {
+            fill_rect(ren, row_rect, COL_ROW_SEL)
+            fill_rect(ren, SdlFRect { x: row_rect.x, y: row_rect.y, w: 3.0, h: row_rect.h }, COL_BLOOD)
+        } else if hover {
+            fill_rect(ren, row_rect, COL_BOX_HOVER)
+        }
+        if row + 1 < WIN_LIST_VISIBLE {
+            fill_rect(ren, SdlFRect { x: row_rect.x + 8.0, y: row_rect.y + WIN_ROW_H - 1.0, w: row_rect.w - 16.0, h: 1.0 }, COL_HAIRLINE)
+        }
+
+        let ws_tag = if win.workspace_id > 0 { "[ws ${win.workspace_id}]" } else { "[flut]" }
+        let ws_col = if selected { COL_BLOOD_BRIGHT } else { COL_DIM }
+        assets.mono_sm.draw(ren, row_rect.x + 10.0, row_rect.y + 7.0, ws_tag, ws_col)
+
+        let name = win.short_name()
+        let name_col = if selected { COL_TEXT_BRIGHT } else { COL_TEXT }
+        assets.mono_sm.draw(ren, row_rect.x + 68.0, row_rect.y + 7.0, name, name_col)
+
+        let dim = "${win.w}x${win.h}"
+        let dim_w = assets.mono_sm.measure(dim)
+        assets.mono_sm.draw(ren, row_rect.x + row_rect.w - dim_w - 12.0, row_rect.y + 7.0, dim, COL_MUTED)
+    }
+
+    // Subtle scroll indicator when list has more items than visible rows
+    if total > WIN_LIST_VISIBLE {
+        let track_h = r.h - 4.0
+        let thumb_h = (WIN_LIST_VISIBLE.to_f32() / total.to_f32()) * track_h
+        let max_scroll = (total - WIN_LIST_VISIBLE).to_f32()
+        let ratio = if max_scroll > 0.0 { s.win_scroll.to_f32() / max_scroll } else { 0.0 }
+        let thumb_y = r.y + 2.0 + ratio * (track_h - thumb_h)
+        fill_rect(ren, SdlFRect { x: r.x + r.w - 4.0, y: thumb_y, w: 2.0, h: thumb_h }, COL_BLOOD_DIM)
+    }
+}
+
+priv fn quality_detail(quality: u8, target_fps: u8, source_tab: SourceTab) -> str {
+    let fps = normalize_target_fps(target_fps)
+    let is_win = !(source_tab is .FullScreen)
+    if quality == QUALITY_FAST {
+        if is_win { "largura máx. 960px · proporção original da janela" }
+        else if fps == FPS_60 { "960x540 · 4.5 Mbps · baixa latência" }
+        else { "960x540 · 2.5 Mbps · economia de banda" }
+    } else if quality == QUALITY_HIGH {
+        if is_win { "largura máx. 1600px · proporção original da janela" }
+        else if fps == FPS_60 { "1600x900 · 10 Mbps · alta nitidez" }
+        else { "1600x900 · 6 Mbps · alta nitidez" }
+    } else if quality == QUALITY_NATIVE {
+        if is_win { "pixels exatos da janela · zero redimensionamento" }
+        else if fps == FPS_60 { "resolução exata do monitor · 16 Mbps · zero resize" }
+        else { "resolução exata do monitor · 12 Mbps · zero resize" }
+    } else {
+        if is_win { "largura máx. 1280px · proporção original da janela" }
+        else if fps == FPS_60 { "1280x720 · 7 Mbps · equilibrado HD" }
+        else { "1280x720 · 4 Mbps · equilibrado HD" }
+    }
+}
+
+priv fn format_fps(fps_tenths: u64) -> str {
+    let whole = fps_tenths / 10
+    let frac = fps_tenths % 10
+    "$whole.$frac fps"
+}
+
+priv fn draw_video_viewport(ren: u64, font: FontAtlas, area: SdlFRect, s: AppState, empty_msg: str) needs { Sdl } {
+    draw_panel(ren, area, COL_VIDEO_BG, COL_HAIRLINE)
+    if s.has_frame && s.tex != 0 && s.tex_w > 0 && s.tex_h > 0 {
+        let dst = fit_aspect(s.tex_w, s.tex_h, area.x + 1.0, area.y + 1.0, area.w - 2.0, area.h - 2.0)
+        let _ = Sdl.render_texture(ren, s.tex, 0, dst)
+    } else {
+        font.draw_centered(ren, area, empty_msg, COL_MUTED)
+    }
+}
+
+/// Renders one complete blood-lang.org-inspired frame for `s`.
+pub fn render_app(ren: u64, assets: UiAssets, s: AppState, now_ns: u64) needs { Sdl } {
+    let w = s.win_w
+    let h = s.win_h
+    let lay = compute_layout(w, h, s.mode, s.source_tab)
+
+    let _ = Sdl.set_draw_color(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255)
+    let _ = Sdl.render_clear(ren)
+
+    match s.mode {
+        .Idle => {
+            if assets.glow_tex != 0 {
+                let _ = Sdl.render_texture(ren, assets.glow_tex, 0, SdlFRect { x: 0.0, y: 0.0, w, h })
+            }
+
+            let top_tag = if s.target_fps == FPS_60 { "blood relay [60fps]" } else { "blood relay [30fps]" }
+            let tw_top = assets.mono_sm.measure(top_tag)
+            assets.mono_sm.draw(ren, w - tw_top - 24.0, 16.0, top_tag, COL_DIM)
+
+            let x = lay.col_x
+            let hero_y = lay.hero_y
+
+            // Hero logo: Blood droplet + bold crimson SHAREBLOOD
+            draw_droplet(ren, assets.droplet_tex, x, hero_y + 1.0, 26.0, 33.0, COL_BLOOD)
+            assets.display.draw(ren, x + 36.0, hero_y, "SHAREBLOOD", COL_BLOOD)
+
+            // Editorial tagline with red highlight pills + black bold text
+            let l1_y = hero_y + 48.0
+            let cx = x
+            assets.mono_md.draw(ren, cx, l1_y + 3.0, "compartilhe tela ou ", COL_TEXT)
+            cx += assets.mono_md.measure("compartilhe tela ou ")
+            cx = draw_blood_tag(ren, assets.mono_md_bold, cx, l1_y, "JANELA")
+            assets.mono_md.draw(ren, cx, l1_y + 3.0, " em ", COL_TEXT)
+            cx += assets.mono_md.measure(" em ")
+            cx = draw_blood_tag(ren, assets.mono_md_bold, cx, l1_y, "60 FPS")
+            assets.mono_md.draw(ren, cx, l1_y + 3.0, " com resolução ", COL_TEXT)
+            cx += assets.mono_md.measure(" com resolução ")
+            cx = draw_blood_tag(ren, assets.mono_md_bold, cx, l1_y, "NATIVA")
+            assets.mono_md.draw(ren, cx, l1_y + 3.0, ".", COL_TEXT)
+
+            let l2_y = l1_y + 27.0
+            let cx2 = x
+            cx2 = draw_blood_tag(ren, assets.mono_md_bold, cx2, l2_y, "CÓDIGO ÚNICO")
+            assets.mono_md.draw(ren, cx2, l2_y + 3.0, " com ", COL_TEXT)
+            cx2 += assets.mono_md.measure(" com ")
+            cx2 = draw_blood_tag(ren, assets.mono_md_bold, cx2, l2_y, "BAIXA LATÊNCIA")
+            assets.mono_md.draw(ren, cx2, l2_y + 3.0, " escrito 100% em ", COL_TEXT)
+            cx2 += assets.mono_md.measure(" escrito 100% em ")
+            cx2 = draw_blood_tag(ren, assets.mono_md_bold, cx2, l2_y, "BLOOD")
+            assets.mono_md.draw(ren, cx2, l2_y + 3.0, ".", COL_TEXT)
+
+            let note_y = l2_y + 34.0
+            assets.mono_sm.draw(ren, x, note_y, "transmissão nativa.", COL_BLOOD_DIM)
+            let nw = assets.mono_sm.measure("transmissão nativa. ")
+            assets.mono_sm.draw(ren, x + nw, note_y, "servidor e aplicativo construídos inteiramente em Blood.", COL_MUTED)
+
+            // Minimal underline mode tabs (matching `AGENT  TERMINAL`)
+            fill_rect(ren, SdlFRect { x: lay.col_x, y: lay.tab_share.y + lay.tab_share.h - 1.0, w: lay.col_w, h: 1.0 }, COL_HAIRLINE)
+            draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.tab_share, "COMPARTILHAR", s.tab is .Share, s.mouse_x, s.mouse_y)
+            draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.tab_watch, "ASSISTIR", s.tab is .Watch, s.mouse_x, s.mouse_y)
+
+            // Server command-style box
+            draw_command_input(
+                ren,
+                assets.mono_sm,
+                assets.mono_md,
+                lay.server_box,
+                "servidor",
+                s.server_input,
+                "127.0.0.1:7878",
+                s.focus is .Server
+            )
+
+            if s.tab is .Share {
+                // Editorial 2-column section: FONTE (Tela inteira / Janela / Portal)
+                let sy = lay.src_screen.y
+                assets.mono_md_bold.draw(ren, x, sy + 3.0, "FONTE", COL_TEXT_BRIGHT)
+                assets.mono_sm.draw(ren, x, sy + 24.0, "o que será transmitido", COL_MUTED)
+                assets.mono_sm.draw(ren, x, sy + 40.0, "na sala gerada.", COL_MUTED)
+
+                fill_rect(ren, SdlFRect { x: lay.src_screen.x, y: sy + 27.0, w: lay.col_w - 196.0, h: 1.0 }, COL_HAIRLINE)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.src_screen, "TELA INTEIRA", s.source_tab is .FullScreen, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.src_window, "JANELA", s.source_tab is .Window, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.src_portal, "PORTAL", s.source_tab is .Portal, s.mouse_x, s.mouse_y)
+
+                match s.source_tab {
+                    .FullScreen => {
+                        assets.mono_sm.draw(ren, lay.src_screen.x, sy + 38.0, "captura todo o monitor ativo com cursor via GPU.", COL_MUTED)
+                    }
+                    .Window => {
+                        let ref_col = if rect_contains(lay.win_refresh, s.mouse_x, s.mouse_y) { COL_TEXT_BRIGHT } else { COL_BLOOD_DIM }
+                        assets.mono_sm.draw_centered(ren, lay.win_refresh, "atualizar", ref_col)
+                        draw_window_list(ren, assets, lay.win_list_box, s)
+                    }
+                    .Portal => {
+                        assets.mono_sm.draw(ren, lay.src_screen.x, sy + 38.0, "abre o seletor do compositor (isola a janela mesmo atrás de outras).", COL_MUTED)
+                    }
+                }
+
+                // Editorial 2-column section: RESOLUÇÃO
+                let ry = lay.q_fast.y
+                assets.mono_md_bold.draw(ren, x, ry + 3.0, "RESOLUÇÃO", COL_TEXT_BRIGHT)
+                assets.mono_sm.draw(ren, x, ry + 24.0, "tamanho enviado aos", COL_MUTED)
+                assets.mono_sm.draw(ren, x, ry + 40.0, "espectadores.", COL_MUTED)
+
+                fill_rect(ren, SdlFRect { x: lay.q_fast.x, y: ry + 27.0, w: lay.col_w - 196.0, h: 1.0 }, COL_HAIRLINE)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.q_fast, "RÁPIDA", s.quality == QUALITY_FAST, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.q_bal, "MÉDIA", s.quality == QUALITY_BALANCED, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.q_high, "ALTA", s.quality == QUALITY_HIGH, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.q_native, "NATIVA", s.quality == QUALITY_NATIVE, s.mouse_x, s.mouse_y)
+
+                assets.mono_sm.draw(ren, lay.q_fast.x, ry + 36.0, quality_detail(s.quality, s.target_fps, s.source_tab), COL_MUTED)
+
+                // Editorial 2-column section: TAXA DE QUADROS + hatched Blood bar
+                let fy = lay.fps_30.y
+                assets.mono_md_bold.draw(ren, x, fy + 3.0, "TAXA DE QUADROS", COL_TEXT_BRIGHT)
+                assets.mono_sm.draw(ren, x, fy + 24.0, "fluidez acelerada", COL_MUTED)
+                assets.mono_sm.draw(ren, x, fy + 40.0, "por GPU.", COL_MUTED)
+
+                fill_rect(ren, SdlFRect { x: lay.fps_30.x, y: fy + 27.0, w: lay.col_w - 196.0, h: 1.0 }, COL_HAIRLINE)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.fps_30, "30 FPS", s.target_fps == FPS_30, s.mouse_x, s.mouse_y)
+                draw_underline_tab(ren, assets.mono_md, assets.mono_md_bold, lay.fps_60, "60 FPS", s.target_fps == FPS_60, s.mouse_x, s.mouse_y)
+
+                let bar_ratio: f32 = if s.target_fps == FPS_60 { 1.0 } else { 0.5 }
+                let bar_w: f32 = 240.0
+                draw_hatched_bar(ren, SdlFRect { x: lay.fps_30.x, y: fy + 39.0, w: bar_w, h: 11.0 }, bar_ratio)
+                let speed_lbl = if s.target_fps == FPS_60 { "2.0x mais fluido" } else { "1.0x padrão" }
+                assets.mono_sm.draw(ren, lay.fps_30.x + bar_w + 14.0, fy + 37.0, speed_lbl, COL_BLOOD)
+
+                draw_action_button(ren, assets.mono_md_bold, lay.primary_btn, "INICIAR COMPARTILHAMENTO  ->", true, s.mouse_x, s.mouse_y)
+            } else {
+                assets.mono_sm.draw(ren, x, lay.code_box.y - 20.0, "CÓDIGO DA SALA (6 CARACTERES)", COL_MUTED)
+                draw_command_input(
+                    ren,
+                    assets.mono_sm,
+                    assets.mono_lg,
+                    lay.code_box,
+                    "sala",
+                    s.code_input,
+                    "EX: K7M-4PX",
+                    s.focus is .Code
+                )
+                let paste_hover = rect_contains(lay.paste_btn, s.mouse_x, s.mouse_y)
+                let paste_col = if paste_hover { COL_TEXT_BRIGHT } else { COL_MUTED }
+                assets.mono_sm.draw_centered(ren, lay.paste_btn, "colar", paste_col)
+
+                assets.mono_sm.draw(ren, x, lay.code_box.y + lay.code_box.h + 14.0, "dica: pressione Enter para entrar ou Ctrl+V para colar o código.", COL_DIM)
+
+                let watch_btn = SdlFRect { x: lay.primary_btn.x, y: lay.code_box.y + lay.code_box.h + 48.0, w: 260.0, h: 42.0 }
+                draw_action_button(ren, assets.mono_md_bold, watch_btn, "ASSISTIR TRANSMISSÃO  ->", true, s.mouse_x, s.mouse_y)
+            }
+
+            let foot_y = lay.primary_btn.y + 52.0
+            let foot_col = if s.status_is_error { COL_BLOOD_BRIGHT } else { COL_DIM }
+            assets.mono_sm.draw(ren, x, foot_y, s.status_msg, foot_col)
+        }
+        .Connecting => {
+            if assets.glow_tex != 0 {
+                let _ = Sdl.render_texture(ren, assets.glow_tex, 0, SdlFRect { x: 0.0, y: 0.0, w, h })
+            }
+            fill_rect(ren, SdlFRect { x: 0.0, y: 0.0, w, h: 58.0 }, COL_BAR)
+            fill_rect(ren, SdlFRect { x: 0.0, y: 57.0, w, h: 1.0 }, COL_HAIRLINE)
+
+            draw_droplet(ren, assets.droplet_tex, 20.0, 16.0, 18.0, 23.0, COL_BLOOD)
+            assets.mono_md_bold.draw(ren, 46.0, 21.0, "SHAREBLOOD", COL_BLOOD)
+            let _ = draw_blood_tag(ren, assets.mono_md_bold, 152.0, 18.0, "CONECTANDO")
+            draw_action_button(ren, assets.mono_sm, lay.stop_btn, "CANCELAR", false, s.mouse_x, s.mouse_y)
+
+            assets.mono_lg.draw_centered(ren, SdlFRect { x: 20.0, y: h * 0.42, w: w - 40.0, h: 40.0 }, s.status_msg, COL_TEXT)
+        }
+        .Sharing => {
+            fill_rect(ren, SdlFRect { x: 0.0, y: 0.0, w, h: 58.0 }, COL_BAR)
+            fill_rect(ren, SdlFRect { x: 0.0, y: 57.0, w, h: 1.0 }, COL_HAIRLINE)
+
+            draw_droplet(ren, assets.droplet_tex, 18.0, 16.0, 18.0, 23.0, COL_BLOOD)
+            assets.mono_md_bold.draw(ren, 44.0, 21.0, "SHAREBLOOD", COL_BLOOD)
+            let _ = draw_blood_tag(ren, assets.mono_md_bold, 150.0, 18.0, "AO VIVO")
+
+            let code_strip = SdlFRect { x: 236.0, y: 11.0, w: 282.0, h: 36.0 }
+            draw_panel(ren, code_strip, COL_BOX, COL_BORDER)
+            assets.mono_sm.draw(ren, 248.0, 22.0, "código", COL_MUTED)
+            let pretty = protocol.format_code(s.active_code)
+            assets.mono_lg.draw(ren, 304.0, 17.0, pretty, COL_TEXT_BRIGHT)
+
+            let copy_lbl = if now_ns < s.copied_until_ns { "copiado!" } else { "copiar" }
+            let copy_col = if now_ns < s.copied_until_ns {
+                COL_BLOOD_BRIGHT
+            } else if rect_contains(lay.copy_btn, s.mouse_x, s.mouse_y) {
+                COL_TEXT_BRIGHT
+            } else {
+                COL_MUTED
+            }
+            assets.mono_sm.draw_centered(ren, lay.copy_btn, copy_lbl, copy_col)
+
+            let viewers_lbl = if s.viewers == 1 { "1 assistindo" } else { "${s.viewers} assistindo" }
+            let tx = 536.0
+            assets.mono_sm.draw(ren, tx, 22.0, viewers_lbl, COL_TEXT)
+            let res_lbl = "${s.tex_w}x${s.tex_h}"
+            assets.mono_sm.draw(ren, tx + 114.0, 22.0, res_lbl, COL_MUTED)
+            let fps_lbl = format_fps(s.fps_tenths)
+            assets.mono_sm.draw(ren, tx + 206.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+
+            if w > 1130.0 {
+                let max_fps: f32 = if s.target_fps == FPS_60 { 600.0 } else { 300.0 }
+                let ratio = s.fps_tenths.to_f32() / max_fps
+                draw_hatched_bar(ren, SdlFRect { x: tx + 286.0, y: 23.0, w: 86.0, h: 10.0 }, ratio)
+            }
+            if w > 1220.0 {
+                let kb_lbl = "${s.last_payload_kb} kb"
+                assets.mono_sm.draw(ren, tx + 382.0, 22.0, kb_lbl, COL_DIM)
+            }
+
+            let prev_lbl = if s.host_preview { "PRÉVIA: ON" } else { "PRÉVIA: OFF" }
+            draw_action_button(ren, assets.mono_sm, lay.preview_btn, prev_lbl, false, s.mouse_x, s.mouse_y)
+            draw_action_button(ren, assets.mono_sm, lay.stop_btn, "PARAR", true, s.mouse_x, s.mouse_y)
+
+            if s.host_preview {
+                let wait_msg = if s.source_tab is .Portal {
+                    "aguardando escolha da janela no seletor do sistema..."
+                } else {
+                    "aguardando próximo quadro-chave para prévia local..."
+                }
+                draw_video_viewport(ren, assets.mono_md, lay.video_area, s, wait_msg)
+            } else {
+                // Low-CPU broadcast dashboard (zero host decoding!)
+                draw_panel(ren, lay.video_area, COL_VIDEO_BG, COL_HAIRLINE)
+                let cx = lay.video_area.x + lay.video_area.w * 0.5
+                let cy = lay.video_area.y + lay.video_area.h * 0.5 - 78.0
+                let box_w: f32 = 520.0
+                let bx = cx - box_w * 0.5
+                draw_panel(ren, SdlFRect { x: bx, y: cy, w: box_w, h: 176.0 }, COL_BOX, COL_BORDER)
+
+                let _ = draw_blood_tag(ren, assets.mono_md_bold, bx + 24.0, cy + 20.0, "H.264 GPU")
+                assets.mono_sm.draw(ren, bx + 116.0, cy + 24.0, "transmitindo ${s.active_source_label}", COL_MUTED)
+
+                let big_code = protocol.format_code(s.active_code)
+                assets.display.draw(ren, bx + 24.0, cy + 56.0, big_code, COL_TEXT_BRIGHT)
+
+                let stat_line = "${s.tex_w}x${s.tex_h}  ·  $fps_lbl  ·  ${s.last_payload_kb} kb/quadro  ·  $viewers_lbl"
+                assets.mono_sm.draw(ren, bx + 24.0, cy + 114.0, stat_line, COL_BLOOD_BRIGHT)
+                assets.mono_sm.draw(ren, bx + 24.0, cy + 140.0, "prévia local pausada para mínimo uso de CPU · clique em PRÉVIA: OFF no topo para ver", COL_DIM)
+            }
+        }
+        .Watching => {
+            fill_rect(ren, SdlFRect { x: 0.0, y: 0.0, w, h: 58.0 }, COL_BAR)
+            fill_rect(ren, SdlFRect { x: 0.0, y: 57.0, w, h: 1.0 }, COL_HAIRLINE)
+
+            draw_droplet(ren, assets.droplet_tex, 18.0, 16.0, 18.0, 23.0, COL_BLOOD)
+            assets.mono_md_bold.draw(ren, 44.0, 21.0, "SHAREBLOOD", COL_BLOOD)
+            let _ = draw_blood_tag(ren, assets.mono_md_bold, 150.0, 18.0, "ASSISTINDO")
+
+            let pretty = protocol.format_code(s.active_code)
+            assets.mono_md_bold.draw(ren, 266.0, 21.0, pretty, COL_TEXT_BRIGHT)
+
+            let res_lbl = "${s.tex_w}x${s.tex_h}"
+            assets.mono_sm.draw(ren, 360.0, 22.0, res_lbl, COL_MUTED)
+            let fps_lbl = format_fps(s.fps_tenths)
+            assets.mono_sm.draw(ren, 452.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+
+            if w > 960.0 {
+                let ratio = s.fps_tenths.to_f32() / 600.0
+                draw_hatched_bar(ren, SdlFRect { x: 534.0, y: 23.0, w: 86.0, h: 10.0 }, ratio)
+                let v_lbl = "${s.viewers} online"
+                assets.mono_sm.draw(ren, 634.0, 22.0, v_lbl, COL_MUTED)
+            }
+
+            let fs_lbl = if s.fullscreen { "JANELA (F11)" } else { "TELA CHEIA" }
+            draw_action_button(ren, assets.mono_sm, lay.fullscreen_btn, fs_lbl, false, s.mouse_x, s.mouse_y)
+            draw_action_button(ren, assets.mono_sm, lay.stop_btn, "SAIR", true, s.mouse_x, s.mouse_y)
+            draw_video_viewport(ren, assets.mono_md, lay.video_area, s, "aguardando quadros do apresentador...")
+        }
+    }
+
+    let _ = Sdl.render_present(ren)
+}
+
+/// Appends filtered printable characters to `dst` up to `max_len`.
+pub fn append_filtered(mut dst: str, raw: str, max_len: u64, code_only: bool) {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    out.push_str(dst)
+    for i in 0..raw.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let c = raw.byte(i)
+        if code_only {
+            let up: u8 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            let ok = (up >= 'A' && up <= 'Z') || (up >= '0' && up <= '9') || up == '-'
+            if ok {
+                out.push_byte(up)
+            }
+        } else if c >= 33 && c <= 126 {
+            out.push_byte(c)
+        }
+    }
+    dst = out.into_str_lossy()
+}
+
+/// Drops the last ASCII/UTF-8 character from a string.
+pub fn pop_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let cut = s.floor_char_boundary(s.len() - 1)
+    let v: view str = s[..cut]
+    v.to_owned()
+}

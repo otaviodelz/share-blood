@@ -1,0 +1,10 @@
+.blood/
+/share-blood-server
+/share-blood-app
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

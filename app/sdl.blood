@@ -1,0 +1,266 @@
+namespace app
+
+pub const SDL_INIT_VIDEO: u32 = 0x20
+pub const SDL_WINDOW_RESIZABLE: u64 = 0x20
+pub const SDL_PIXELFORMAT_RGBA32: u32 = 0x16762004
+pub const SDL_PIXELFORMAT_IYUV: u32 = 0x56555949
+pub const SDL_TEXTUREACCESS_STREAMING: i32 = 1
+pub const SDL_SCALEMODE_LINEAR: i32 = 1
+pub const SDL_BLENDMODE_BLEND: u32 = 0x1
+
+pub const SDL_EVENT_QUIT: u32 = 0x100
+pub const SDL_EVENT_WINDOW_RESIZED: u32 = 0x206
+pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210
+pub const SDL_EVENT_KEY_DOWN: u32 = 0x300
+pub const SDL_EVENT_TEXT_INPUT: u32 = 0x303
+pub const SDL_EVENT_MOUSE_MOTION: u32 = 0x400
+pub const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401
+pub const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402
+pub const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403
+
+pub const SDL_KMOD_CTRL: u16 = 0xc0
+pub const SDLK_RETURN: u32 = 0x0d
+pub const SDLK_BACKSPACE: u32 = 0x08
+pub const SDLK_ESCAPE: u32 = 0x1b
+pub const SDLK_TAB: u32 = 0x09
+pub const SDLK_C: u32 = 0x63
+pub const SDLK_V: u32 = 0x76
+pub const SDLK_F11: u32 = 0x40000044
+
+@repr(C)
+@derive(Copy)
+pub struct SdlFRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@repr(C)
+pub struct SdlEventBuf {
+    pub bytes: [u8; 128]
+}
+
+pub fn SdlEventBuf.zero() -> SdlEventBuf {
+    SdlEventBuf { bytes: [0; 128] }
+}
+
+priv fn le_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1].to_u32() << 8
+    let b2 = b[at + 2].to_u32() << 16
+    let b3 = b[at + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn le_u64(b: [u8], at: u64) -> u64 {
+    let lo = le_u32(b, at).to_u64()
+    let hi = le_u32(b, at + 4).to_u64() << 32
+    lo | hi
+}
+
+pub fn SdlEventBuf.event_type(ev: SdlEventBuf) -> u32 {
+    le_u32(ev.bytes, 0)
+}
+
+pub fn SdlEventBuf.key_code(ev: SdlEventBuf) -> u32 {
+    le_u32(ev.bytes, 28)
+}
+
+pub fn SdlEventBuf.key_mod(ev: SdlEventBuf) -> u16 {
+    le_u16(ev.bytes, 32)
+}
+
+pub fn SdlEventBuf.mouse_button(ev: SdlEventBuf) -> u8 {
+    ev.bytes[24]
+}
+
+pub fn SdlEventBuf.mouse_button_x(ev: SdlEventBuf) -> f32 {
+    std.f32.from_bits(le_u32(ev.bytes, 28))
+}
+
+pub fn SdlEventBuf.mouse_button_y(ev: SdlEventBuf) -> f32 {
+    std.f32.from_bits(le_u32(ev.bytes, 32))
+}
+
+pub fn SdlEventBuf.mouse_motion_x(ev: SdlEventBuf) -> f32 {
+    std.f32.from_bits(le_u32(ev.bytes, 28))
+}
+
+pub fn SdlEventBuf.mouse_motion_y(ev: SdlEventBuf) -> f32 {
+    std.f32.from_bits(le_u32(ev.bytes, 32))
+}
+
+pub fn SdlEventBuf.wheel_y(ev: SdlEventBuf) -> f32 {
+    std.f32.from_bits(le_u32(ev.bytes, 28))
+}
+
+pub fn SdlEventBuf.text_ptr(ev: SdlEventBuf) -> u64 {
+    le_u64(ev.bytes, 24)
+}
+
+extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(win: u64) = "SDL_DestroyWindow"
+    fn set_window_title(win: u64, title: std.ffi.CStr) -> bool = "SDL_SetWindowTitle"
+    fn get_window_size(win: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn set_window_fullscreen(win: u64, fullscreen: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn start_text_input(win: u64) -> bool = "SDL_StartTextInput"
+    fn stop_text_input(win: u64) -> bool = "SDL_StopTextInput"
+    fn create_renderer(win: u64, name: Option<std.ffi.CStr>) -> u64 = "SDL_CreateRenderer"
+    fn destroy_renderer(ren: u64) = "SDL_DestroyRenderer"
+    fn get_output_size(ren: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetCurrentRenderOutputSize"
+    fn set_draw_color(ren: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor"
+    fn set_draw_blend_mode(ren: u64, mode: u32) -> bool = "SDL_SetRenderDrawBlendMode"
+    fn render_clear(ren: u64) -> bool = "SDL_RenderClear"
+    fn render_fill_rect(ren: u64, rect: SdlFRect) -> bool = "SDL_RenderFillRect"
+    fn render_rect(ren: u64, rect: SdlFRect) -> bool = "SDL_RenderRect"
+    fn render_line(ren: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> bool = "SDL_RenderLine"
+    fn render_present(ren: u64) -> bool = "SDL_RenderPresent"
+    fn set_render_scale(ren: u64, sx: f32, sy: f32) -> bool = "SDL_SetRenderScale"
+    fn render_debug_text(ren: u64, x: f32, y: f32, text: std.ffi.CStr) -> bool = "SDL_RenderDebugText"
+    fn create_texture(ren: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn set_texture_scale_mode(tex: u64, mode: i32) -> bool = "SDL_SetTextureScaleMode"
+    fn set_texture_blend_mode(tex: u64, mode: u32) -> bool = "SDL_SetTextureBlendMode"
+    fn set_texture_color_mod(tex: u64, r: u8, g: u8, b: u8) -> bool = "SDL_SetTextureColorMod"
+    fn set_texture_alpha_mod(tex: u64, a: u8) -> bool = "SDL_SetTextureAlphaMod"
+    fn update_texture(tex: u64, rect: u64, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
+    fn update_yuv_texture(
+        tex: u64,
+        rect: u64,
+        @ptr y_plane: [u8],
+        y_pitch: i32,
+        @ptr u_plane: [u8],
+        u_pitch: i32,
+        @ptr v_plane: [u8],
+        v_pitch: i32
+    ) -> bool = "SDL_UpdateYUVTexture"
+    fn render_texture(ren: u64, tex: u64, srcrect: u64, dstrect: SdlFRect) -> bool = "SDL_RenderTexture"
+    fn render_texture_part(ren: u64, tex: u64, srcrect: SdlFRect, dstrect: SdlFRect) -> bool = "SDL_RenderTexture"
+    fn destroy_texture(tex: u64) = "SDL_DestroyTexture"
+    fn poll_event(mut ev: SdlEventBuf) -> bool = "SDL_PollEvent"
+    fn delay(ms: u32) = "SDL_Delay"
+    fn set_clipboard_text(text: std.ffi.CStr) -> bool = "SDL_SetClipboardText"
+    fn get_clipboard_text() -> u64 = "SDL_GetClipboardText"
+    fn strlcpy(@ptr mut dst: [u8], src: u64, maxlen: std.ffi.CSize) -> std.ffi.CSize = "SDL_strlcpy"
+    fn memcpy(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+    fn free_ptr(ptr: u64) = "SDL_free"
+}
+
+/// Safely copies a NUL-terminated C string from a raw pointer into a Blood str via SDL_strlcpy.
+pub fn read_cstr_lossy(addr: u64, max_len: u64) -> str needs { Sdl } {
+    if addr == 0 {
+        return ""
+    }
+    let cap: u64 = if max_len > 255 { 255 } else { max_len }
+    let buf: [u8; 256] = [0; 256]
+    let n = Sdl.strlcpy(mut buf, addr, std.ffi.CSize.from_u64(cap + 1)).to_u64()
+    let take: u64 = if n < cap { n } else { cap }
+    std.text.from_utf8_lossy(buf[0..take])
+}
+
+/// Writes `text` to the system clipboard via SDL3.
+pub fn clipboard_set(text: str) -> bool needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str(text)
+        match cs {
+            .Ok(c) => Sdl.set_clipboard_text(c)
+            .Err(_) => false
+        }
+    }
+}
+
+/// Reads text from the system clipboard via SDL3.
+pub fn clipboard_get() -> str needs { Sdl } {
+    let raw = Sdl.get_clipboard_text()
+    if raw == 0 {
+        return ""
+    }
+    let text = read_cstr_lossy(raw, 256)
+    Sdl.free_ptr(raw)
+    text
+}
+
+/// Computes a centered aspect-preserving destination rectangle inside a viewport box.
+pub fn fit_aspect(src_w: u32, src_h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32) -> SdlFRect {
+    if src_w == 0 || src_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return SdlFRect { x: dst_x, y: dst_y, w: dst_w, h: dst_h }
+    }
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let dw = dst_w.to_f64()
+    let dh = dst_h.to_f64()
+    let scale_x = dw / sw
+    let scale_y = dh / sh
+    let scale = if scale_x < scale_y { scale_x } else { scale_y }
+    let rw = (sw * scale).to_f32()
+    let rh = (sh * scale).to_f32()
+    let rx = dst_x + (dst_w - rw) * 0.5
+    let ry = dst_y + (dst_h - rh) * 0.5
+    SdlFRect { x: rx, y: ry, w: rw, h: rh }
+}
+
+/// Point-in-rect hit test.
+pub fn rect_contains(r: SdlFRect, px: f32, py: f32) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+@derive(Copy)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+pub fn fill_rect(ren: u64, r: SdlFRect, c: Rgba) needs { Sdl } {
+    let _ = Sdl.set_draw_color(ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.render_fill_rect(ren, r)
+}
+
+pub fn stroke_rect(ren: u64, r: SdlFRect, c: Rgba) needs { Sdl } {
+    let _ = Sdl.set_draw_color(ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.render_rect(ren, r)
+}
+
+/// Draws a slightly rounded card/button panel with fill and 1px border.
+pub fn draw_panel(ren: u64, r: SdlFRect, bg: Rgba, border: Rgba) needs { Sdl } {
+    fill_rect(ren, r, bg)
+    stroke_rect(ren, r, border)
+}
+
+/// Draws crisp scaled monospace text using SDL3's built-in 8x8 glyph renderer.
+pub fn draw_text(ren: u64, x: f32, y: f32, scale: f32, text: str, c: Rgba) needs { Sdl } {
+    if text.is_empty() {
+        return
+    }
+    let _ = Sdl.set_draw_color(ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.set_render_scale(ren, scale, scale)
+    provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str(text)
+        if cs is .Ok(c_text) {
+            let _ = Sdl.render_debug_text(ren, x / scale, y / scale, c_text)
+        }
+    }
+    let _ = Sdl.set_render_scale(ren, 1.0, 1.0)
+}
+
+/// Returns the rendered pixel width of `text` at `scale`.
+pub fn text_width(text: str, scale: f32) -> f32 {
+    text.len().to_f32() * 8.0 * scale
+}
+
+/// Draws text centered inside `r`.
+pub fn draw_text_centered(ren: u64, r: SdlFRect, scale: f32, text: str, c: Rgba) needs { Sdl } {
+    let tw = text_width(text, scale)
+    let th = 8.0 * scale
+    let tx = r.x + (r.w - tw) * 0.5
+    let ty = r.y + (r.h - th) * 0.5
+    draw_text(ren, tx, ty, scale, text, c)
+}

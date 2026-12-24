@@ -1,0 +1,211 @@
+namespace app
+
+test "fit_aspect preserves 16:9 ratio centered inside wider and taller viewports" {
+    // Wider viewport: height-constrained, centered horizontally.
+    let wide = fit_aspect(1920, 1080, 0.0, 0.0, 1600.0, 500.0)
+    assert wide.h > 499.0 && wide.h < 501.0
+    assert wide.w > 888.0 && wide.w < 890.0
+    assert wide.x > 355.0 && wide.x < 357.0
+
+    // Taller viewport: width-constrained, centered vertically.
+    let tall = fit_aspect(1920, 1080, 10.0, 20.0, 800.0, 800.0)
+    assert tall.w > 799.0 && tall.w < 801.0
+    assert tall.h > 449.0 && tall.h < 451.0
+    assert tall.y > 194.0 && tall.y < 196.0
+}
+
+test "capture command selects grim on Wayland and ffmpeg on X11" {
+    let wl = build_capture_command(QUALITY_BALANCED, .FullScreen, .Some("wayland-1"), .Some(":0"))
+    assert wl.program == "grim"
+    assert wl.args.contains("jpeg")
+
+    let sample_win = WindowEntry {
+        address: "0x1"
+        class_name: "foot"
+        title: "term"
+        x: 100
+        y: 26
+        w: 800
+        h: 600
+        workspace_id: 2
+    }
+    let wl_win = build_capture_command(QUALITY_NATIVE, .Window { entry: sample_win }, .Some("wayland-1"), .None)
+    assert wl_win.args.contains("-g")
+    assert wl_win.args.contains("100,26 800x600")
+
+    let x11 = build_capture_command(QUALITY_FAST, .FullScreen, .None, .Some(":1"))
+    assert x11.program == "ffmpeg"
+    assert x11.args.contains("x11grab")
+    assert x11.args.contains(":1")
+}
+
+test "input filtering normalizes share codes and strips control chars" {
+    let code = ""
+    append_filtered(mut code, "a7k-2p!x\n", 8, true)
+    assert code == "A7K-2PX"
+    assert pop_char(code) == "A7K-2P"
+
+    let srv = ""
+    append_filtered(mut srv, "192.168.1.5:7878\n ", 32, false)
+    assert srv == "192.168.1.5:7878"
+}
+
+test "jpeg encode and decode round-trip overwrites previous buffer contents" {
+    let red_pixels = Vec.with_capacity<u8>(16 * 16 * 4)
+    let blue_pixels = Vec.with_capacity<u8>(16 * 16 * 4)
+    for _ in 0u64..(16 * 16) {
+        red_pixels.push(230)
+        red_pixels.push(20)
+        red_pixels.push(20)
+        red_pixels.push(255)
+
+        blue_pixels.push(20)
+        blue_pixels.push(40)
+        blue_pixels.push(235)
+        blue_pixels.push(255)
+    }
+    let jpeg1 = image.jpeg_encode_420(image.Image { w: 16, h: 16, pixels: red_pixels }, 85)?
+    let jpeg2 = image.jpeg_encode_420(image.Image { w: 16, h: 16, pixels: blue_pixels }, 85)?
+
+    let decoded = Vec.new<u8>()
+    let (w1, h1) = decode_jpeg_frame(jpeg1, mut decoded)?
+    assert w1 == 16 && h1 == 16
+    assert decoded.len() == 16 * 16 * 4
+    assert decoded[0] > 180 && decoded[2] < 80
+
+    // Decoding a second frame into the same buffer must replace bytes 0..len, not append!
+    let (w2, h2) = decode_jpeg_frame(jpeg2, mut decoded)?
+    assert w2 == 16 && h2 == 16
+    assert decoded.len() == 16 * 16 * 4
+    assert decoded[0] < 80 && decoded[2] > 180
+}
+
+test "find_mjpeg_frame extracts concatenated JPEGs from a stream" {
+    let p = Vec.with_capacity<u8>(8 * 8 * 4)
+    for _ in 0u64..(8 * 8) {
+        p.push(100)
+        p.push(150)
+        p.push(200)
+        p.push(255)
+    }
+    let j1 = image.jpeg_encode_420(image.Image { w: 8, h: 8, pixels: p.clone() }, 75)?
+    let j2 = image.jpeg_encode_420(image.Image { w: 8, h: 8, pixels: p }, 75)?
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(j1)
+    stream.push_bytes(j2)
+
+    let step1 = find_mjpeg_frame(stream)
+    let .Frame { start: s1, end: e1 } = step1 else { assert false; return }
+    assert s1 == 0 && e1 == j1.len()
+
+    let step2 = find_mjpeg_frame(stream.view_range(e1, stream.len()))
+    let .Frame { start: s2, end: e2 } = step2 else { assert false; return }
+    assert s2 == 0 && e2 == j2.len()
+}
+
+test "jpeg_dimensions parses SOF dimensions without full decode" {
+    let p = Vec.with_capacity<u8>(32 * 24 * 4)
+    for _ in 0u64..(32 * 24) {
+        p.push(10)
+        p.push(20)
+        p.push(30)
+        p.push(255)
+    }
+    let jpg = image.jpeg_encode_420(image.Image { w: 32, h: 24, pixels: p }, 75)?
+    assert jpeg_dimensions(jpg) == .Some((32, 24))
+}
+
+test "build_stream_command honors 30 and 60 fps targets, native resolution, windows and portal" {
+    let c60 = build_stream_command(QUALITY_BALANCED, FPS_60, .FullScreen, .Some("wayland-1"), .None)
+    assert c60.args[1].contains("-f 60")
+    assert c60.args[1].contains("-s 1280x720")
+
+    let c30 = build_stream_command(QUALITY_BALANCED, FPS_30, .FullScreen, .Some("wayland-1"), .None)
+    assert c30.args[1].contains("-f 30")
+
+    let c_nat = build_stream_command(QUALITY_NATIVE, FPS_60, .FullScreen, .Some("wayland-1"), .None)
+    assert c_nat.args[1].contains("-f 60")
+    assert !c_nat.args[1].contains(" -s ")
+
+    let sample_win = WindowEntry {
+        address: "0xabc"
+        class_name: "com.t3tools.T3Code"
+        title: "share-blood"
+        x: 0
+        y: 26
+        w: 1280
+        h: 1414
+        workspace_id: 2
+    }
+    let c_win = build_stream_command(QUALITY_BALANCED, FPS_60, .Window { entry: sample_win.clone() }, .Some("wayland-1"), .None)
+    assert c_win.args[1].contains("-w 1280x1414+0+26")
+    assert !c_win.args[1].contains(" -s ")
+    assert c_win.args[1].contains("scale='min(1280,iw)':-2")
+
+    let c_win_nat = build_stream_command(QUALITY_NATIVE, FPS_60, .Window { entry: sample_win }, .Some("wayland-1"), .None)
+    assert c_win_nat.args[1].contains("-w 1280x1414+0+26")
+    assert !c_win_nat.args[1].contains("-vf")
+
+    let c_portal = build_stream_command(QUALITY_NATIVE, FPS_60, .Portal, .Some("wayland-1"), .None)
+    assert c_portal.args[1].contains("-w portal")
+
+    let x11_nat = build_stream_command(QUALITY_NATIVE, FPS_60, .FullScreen, .None, .Some(":0"))
+    assert !x11_nat.args.contains("-vf")
+}
+
+test "parse_hyprland_clients filters hidden/own windows and sorts by workspace" {
+    let sample = r#"[
+        {"address":"0x1","mapped":true,"hidden":false,"at":[1280,26],"size":[1280,707],"class":"foot","title":"terminal","workspace":{"id":3}},
+        {"address":"0x2","mapped":false,"hidden":false,"at":[0,0],"size":[800,600],"class":"ghost","title":"unmapped","workspace":{"id":1}},
+        {"address":"0x3","mapped":true,"hidden":false,"at":[0,26],"size":[1280,1414],"class":"T3Code","title":"share-blood","workspace":{"id":1}},
+        {"address":"0x4","mapped":true,"hidden":false,"at":[0,0],"size":[1120,740],"class":"ShareBlood","title":"ShareBlood","workspace":{"id":2}}
+    ]"#
+    let wins = parse_hyprland_clients(sample)?
+    assert wins.len() == 2
+    assert wins[0].workspace_id == 1
+    assert wins[0].class_name == "T3Code"
+    assert wins[0].region_spec() == "1280x1414+0+26"
+    assert wins[1].workspace_id == 3
+    assert wins[1].grim_geometry() == "1280,26 1280x707"
+}
+
+test "H264Splitter extracts self-contained keyframe and delta access units" {
+    let stream = std.bytes.Bytes.new()
+    // AU 1: SPS (0x67) + PPS (0x68) + IDR (0x65)
+    stream.push_bytes(b"\x00\x00\x00\x01\x67\x42\x00\x1f")
+    stream.push_bytes(b"\x00\x00\x00\x01\x68\xce\x3c\x80")
+    stream.push_bytes(b"\x00\x00\x00\x01\x65\x88\x84\x01\x02")
+    // AU 2: P-frame (0x41) + Filler (0x0c, should be stripped)
+    stream.push_bytes(b"\x00\x00\x00\x01\x41\x9a\x22\x33")
+    stream.push_bytes(b"\x00\x00\x00\x01\x0c\xff\xff\x80")
+    // AU 3: IDR without inline SPS/PPS (splitter must auto-prepend cached SPS+PPS!)
+    stream.push_bytes(b"\x00\x00\x00\x01\x65\x88\x99\xaa")
+    // Marker for start of AU 4 so AU 3 completes
+    stream.push_bytes(b"\x00\x00\x00\x01\x41\x01")
+
+    let sp = H264Splitter.new()
+    let pos: u64 = 0
+
+    let s1 = sp.extract_unit(stream.view_range(pos, stream.len()))
+    let .Unit { data: u1, is_key: k1, consumed: c1 } = s1 else { assert false; return }
+    assert k1 && u1.len() == 25
+    pos += c1
+
+    let s2 = sp.extract_unit(stream.view_range(pos, stream.len()))
+    let .Unit { data: u2, is_key: k2, consumed: c2 } = s2 else { assert false; return }
+    assert !k2 && u2.len() == 8 // filler stripped!
+    pos += c2
+
+    let s3 = sp.extract_unit(stream.view_range(pos, stream.len()))
+    let .Unit { data: u3, is_key: k3, .. } = s3 else { assert false; return }
+    // Cached SPS (8B) + PPS (8B) + IDR (8B) = 24B!
+    assert k3 && u3.len() == 24
+}
+
+test "build_h264_stream_command runs gpu-screen-recorder directly with zero ffmpeg on Wayland" {
+    let cmd = build_h264_stream_command(QUALITY_NATIVE, FPS_60, .FullScreen, .Some("wayland-1"), .None)
+    assert cmd.program == "gpu-screen-recorder"
+    assert cmd.args.contains("h264")
+    assert !cmd.args.contains("-s")
+}

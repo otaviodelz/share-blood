@@ -1,0 +1,18 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["SDL_*", "FT_*", "av_*", "avcodec_*"]
+        linux: Link {
+            libs: ["SDL3", "freetype", "avcodec", "avutil"]
+        }
+        macos: Link {
+            libs: ["SDL3", "freetype", "avcodec", "avutil"]
+        }
+    } }
+}

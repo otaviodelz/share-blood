@@ -1,0 +1,8 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    entry: "server.main"
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}

@@ -1,0 +1,295 @@
+namespace server
+
+pub const DEFAULT_WORKERS: u64 = 32
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+priv fn send_error(fd: std.os.Fd, code: u8, message: str, mut scratch: std.bytes.Bytes) needs { std.sys.Net } {
+    let _ = try protocol.send_message(fd, .Error { code, message: message.clone() }, mut scratch)
+}
+
+priv fn handle_host_session(fd: std.os.Fd, mut reader: protocol.ConnReader, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let scratch = std.bytes.Bytes.with_capacity(65536)
+    let code_opt: Option<str> = try {
+        let c = Shared.with_mutex(hub) { mut h =>
+            h.create_room()?
+        }
+        .Some(c)
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+    let .Some(code) = code_opt else {
+        send_error(fd, protocol.ERR_SERVER_BUSY, "Falha ao gerar codigo", mut scratch)
+        return
+    }
+    defer {
+        Shared.with_mutex(hub) { mut h =>
+            h.close_room(code)
+        }
+        if verbose {
+            let pretty = protocol.format_code(code)
+            log_line("[server] sala $pretty encerrada")
+        }
+    }
+
+    if verbose {
+        let active_n = Shared.with_mutex(hub) { mut h => h.active_room_count() }
+        let pretty = protocol.format_code(code)
+        log_line("[server] nova sala criada: $pretty (ativas: $active_n)")
+    }
+
+    let created = try protocol.send_message(fd, .RoomCreated { code: code.clone() }, mut scratch)
+    if created.is_err() {
+        return
+    }
+
+    let last_viewers: u32 = 0
+
+    loop {
+        let next_opt: Option<protocol.Message> = try reader.read_message(fd)
+        let .Some(msg) = next_opt else {
+            break
+        }
+        match move msg {
+            .Frame { seq, width, height, codec, data } => {
+                let frame_buf = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
+                protocol.encode_frame_raw(seq, width, height, codec, data, mut frame_buf)
+                let pkt = std.bytes.Bytes.into_vec(move frame_buf)
+                let v_opt = Shared.with_mutex(hub) { mut h =>
+                    h.publish_frame(code, codec, move pkt)
+                }
+                let .Some(viewers) = v_opt else {
+                    break
+                }
+                if viewers != last_viewers {
+                    last_viewers = viewers
+                    let sent = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
+                    if sent.is_err() {
+                        break
+                    }
+                }
+            }
+            .Ping { nonce } => {
+                let sent = try protocol.send_message(fd, .Pong { nonce }, mut scratch)
+                if sent.is_err() {
+                    break
+                }
+                let v_opt = Shared.with_mutex(hub) { mut h =>
+                    h.viewer_count(code)
+                }
+                if v_opt is .Some(viewers) && viewers != last_viewers {
+                    last_viewers = viewers
+                    let sent2 = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
+                    if sent2.is_err() {
+                        break
+                    }
+                }
+            }
+            .StopShare => break
+            _ => {
+                send_error(fd, protocol.ERR_PROTOCOL, "Mensagem inesperada do host", mut scratch)
+                break
+            }
+        }
+    }
+}
+
+priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let scratch = std.bytes.Bytes.with_capacity(256)
+    let norm_res = try protocol.normalize_code(raw_code)
+    let code = match move norm_res {
+        .Ok(c) => c
+        .Err(_) => {
+            send_error(fd, protocol.ERR_INVALID_CODE, "Codigo invalido (use 6 letras/numeros)", mut scratch)
+            return
+        }
+    }
+
+    let joined_opt = Shared.with_mutex(hub) { mut h =>
+        h.join_room(code)
+    }
+    let .Some(initial_viewers) = joined_opt else {
+        send_error(fd, protocol.ERR_ROOM_NOT_FOUND, "Sala nao encontrada ou encerrada", mut scratch)
+        return
+    }
+
+    defer {
+        Shared.with_mutex(hub) { mut h =>
+            h.leave_room(code)
+        }
+        if verbose {
+            let pretty = protocol.format_code(code)
+            log_line("[server] espectador saiu da sala $pretty")
+        }
+    }
+
+    if verbose {
+        let pretty = protocol.format_code(code)
+        log_line("[server] espectador entrou na sala $pretty ($initial_viewers assistindo)")
+    }
+
+    let ok = try protocol.send_message(fd, .Joined { code: code.clone(), viewers: initial_viewers }, mut scratch)
+    if ok.is_err() {
+        return
+    }
+
+    let last_seq: u64 = 0
+    let last_viewers: u32 = initial_viewers
+    let idle_ticks: u64 = 0
+
+    loop {
+        if std.tasks.scope_cancelled() {
+            let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+            break
+        }
+        let poll = Shared.with_mutex(hub) { mut h =>
+            h.poll_viewer(code, last_seq)
+        }
+        match move poll {
+            .Closed => {
+                let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+                break
+            }
+            .Active { viewers, frame_seq, frame_packet } => {
+                let did_send = false
+                if viewers != last_viewers {
+                    last_viewers = viewers
+                    let res = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
+                    if res.is_err() {
+                        break
+                    }
+                    did_send = true
+                }
+                if frame_packet is .Some(pkt) {
+                    last_seq = frame_seq
+                    let bytes = std.bytes.Bytes.from_vec(move pkt)
+                    let res = try protocol.write_all(fd, bytes)
+                    if res.is_err() {
+                        break
+                    }
+                    did_send = true
+                }
+                if did_send {
+                    idle_ticks = 0
+                    continue
+                } else {
+                    idle_ticks += 1
+                    // Periodic lightweight Ping every ~2s to detect dead viewers promptly.
+                    if idle_ticks >= 2000 {
+                        idle_ticks = 0
+                        let ping_res = try protocol.send_message(fd, .Ping { nonce: last_seq }, mut scratch)
+                        if ping_res.is_err() {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let slept = try std.tasks.sleep(std.time.millis(1))
+        if slept.is_err() {
+            break
+        }
+    }
+}
+
+priv fn handle_client(move fd: std.os.Fd, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+    let reader = protocol.ConnReader.new()
+    let scratch = std.bytes.Bytes.with_capacity(256)
+
+    let first_opt: Option<protocol.Message> = try reader.read_message(fd)
+    let .Some(first) = first_opt else {
+        return
+    }
+    match move first {
+        .HelloHost => handle_host_session(fd, mut reader, hub, verbose)
+        .JoinRoom { code } => handle_viewer_session(fd, code, hub, verbose)
+        .Ping { nonce } => {
+            let _ = try protocol.send_message(fd, .Pong { nonce }, mut scratch)
+        }
+        _ => {
+            send_error(fd, protocol.ERR_PROTOCOL, "Esperado HelloHost ou JoinRoom", mut scratch)
+        }
+    }
+}
+
+priv fn worker_loop(ch: std.sync.Channel<std.os.Fd>, move hub: Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer Shared.release_mutex(move hub)
+    loop {
+        let fd_res = try ch.recv()
+        match move fd_res {
+            .Ok(fd) => handle_client(move fd, hub, verbose)
+            .Err(_) => break
+        }
+    }
+}
+
+/// Runs the relay server accept loop on `listener` until cancelled or `stop` is triggered.
+pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hub_inner = Hub.new()?
+    let hub = Shared.new_mutex(move hub_inner)
+    defer Shared.release_mutex(move hub)
+
+    let worker_count: u64 = if workers == 0 { 1 } else { workers }
+    let ch = std.sync.Channel.new<std.os.Fd>(worker_count * 2)
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..worker_count {
+            let t = fork {
+                let hub_ref = hub.share()
+                worker_loop(ch, move hub_ref, verbose)
+            }
+            tasks.push_linear(move t)
+        }
+
+        // Accept loop on the main task; checks cancellation periodically using nonblocking accept.
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        loop {
+            if std.tasks.scope_cancelled() {
+                break
+            }
+            let acc = try std.sys.Net.accept_nonblocking(listener)
+            match move acc {
+                .Ok(client_fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                    let sent = ch.try_send(move client_fd)
+                    match move sent {
+                        .Ok(_) => ()
+                        .Err(.Full { item: dropped_fd }) => {
+                            let sc = std.bytes.Bytes.with_capacity(128)
+                            send_error(dropped_fd, protocol.ERR_SERVER_BUSY, "Servidor lotado", mut sc)
+                            std.sys.Net.close_quiet(move dropped_fd)
+                        }
+                        .Err(.Closed { item: dropped_fd }) => {
+                            std.sys.Net.close_quiet(move dropped_fd)
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        let slept = try std.tasks.sleep(std.time.millis(10))
+                        if slept.is_err() {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(ch)
+        Vec.drain_with(move tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}

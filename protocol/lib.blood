@@ -1,0 +1,118 @@
+namespace protocol
+
+pub const DEFAULT_PORT: u16 = 7878
+pub const DEFAULT_ADDR: str = "127.0.0.1:7878"
+pub const CODE_LEN: u64 = 6
+
+// 32 unambiguous uppercase ASCII characters (excludes 0, O, 1, I, L).
+pub const CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+@derive(Eq, Show)
+pub struct BadCode {
+    pub raw: str
+}
+
+/// Generates a 6-character share code from at least 6 random bytes.
+pub fn generate_code(rand_bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(CODE_LEN)
+    let alpha_len = CODE_ALPHABET.len()
+    for i in 0..CODE_LEN {
+        let b: u8 = if i < rand_bytes.len() { rand_bytes[i] } else { 0 }
+        let idx = b.to_u64() % alpha_len
+        out.push_byte(CODE_ALPHABET.byte(idx))
+    }
+    out.into_str() catch { std.Malformed { .. } => "AAAAAA" }
+}
+
+/// Strips whitespace and hyphens, uppercases ASCII letters, and validates a 6-char share code.
+pub fn normalize_code(raw: str) -> str fails { BadCode } {
+    let out = std.bytes.Bytes.with_capacity(CODE_LEN)
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '-' || c == '_' {
+            continue
+        }
+        let up: u8 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        let is_alpha = up >= 'A' && up <= 'Z'
+        let is_digit = up >= '0' && up <= '9'
+        if !is_alpha && !is_digit {
+            fail BadCode { raw: raw.clone() }
+        }
+        if out.len() >= CODE_LEN {
+            fail BadCode { raw: raw.clone() }
+        }
+        out.push_byte(up)
+    }
+    if out.len() != CODE_LEN {
+        fail BadCode { raw: raw.clone() }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail BadCode { raw: raw.clone() } }
+}
+
+/// Formats a canonical 6-char code ("K7M4PX") for display ("K7M-4PX").
+pub fn format_code(code: str) -> str {
+    if code.len() != CODE_LEN {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_str_range(code, 0, 3)
+    out.push_byte('-')
+    out.push_str_range(code, 3, 3)
+    out.into_str() catch { std.Malformed { .. } => code.clone() }
+}
+
+/// Splits "host:port" or "host" into (host, port), defaulting port to DEFAULT_PORT.
+pub fn split_host_port(raw: str) -> (str, u16) fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let colon = try trimmed.find(":")
+    match colon {
+        .Ok(idx) => {
+            let host_v: view str = trimmed[..idx]
+            if host_v.is_empty() {
+                fail std.Malformed { at: idx }
+            }
+            let host = host_v.to_owned()
+            let port_v: view str = trimmed[(idx + 1)..]
+            if port_v.is_empty() {
+                fail std.Malformed { at: idx + 1 }
+            }
+            let port_s = port_v.to_owned()
+            let p64 = std.num.parse_u64(port_s) catch {
+                std.Malformed { .. } => fail std.Malformed { at: idx + 1 }
+                std.Overflow { .. } => fail std.Malformed { at: idx + 1 }
+            }
+            if p64 == 0 || p64 > 65535 {
+                fail std.Malformed { at: idx + 1 }
+            }
+            (host, p64.to_u16())
+        }
+        .Err(_) => (trimmed, DEFAULT_PORT)
+    }
+}
+
+/// Parses an IPv4 "host:port" (mapping "localhost" -> 127.0.0.1) without DNS.
+pub fn parse_server_addr(raw: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let (host, port) = split_host_port(raw)?
+    let ip_str = if host == "localhost" { "127.0.0.1" } else { host }
+    let ip = std.sys.Ipv4Addr.parse(ip_str)?
+    std.sys.SocketAddr.v4(ip, port)
+}
+
+/// Parses or resolves a "host:port" server address via DNS when needed.
+pub fn resolve_server_addr(raw: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.Malformed, std.sys.DnsError } {
+    let parsed = try parse_server_addr(raw)
+    if parsed is .Ok(addr) {
+        return addr
+    }
+    let (host, port) = split_host_port(raw)?
+    let ips = std.sys.Dns.resolve(host)?
+    let addrs = std.sys.SocketAddr.from_dns(ips, port)?
+    if addrs.get_cloned(0) is .Some(a) {
+        a
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}

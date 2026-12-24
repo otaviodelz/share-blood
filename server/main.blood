@@ -1,0 +1,104 @@
+namespace server
+
+priv struct CliConfig {
+    host: str
+    port: u16
+    workers: u64
+    show_help: bool
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliConfig fails { std.Malformed } {
+    let host = "0.0.0.0"
+    let port: u16 = protocol.DEFAULT_PORT
+    let workers: u64 = DEFAULT_WORKERS
+    let show_help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+            i += 1
+        } else if a == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--port" && i + 1 < args.len() {
+            let p = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if p == 0 || p > 65535 {
+                fail std.Malformed { at: i }
+            }
+            port = p.to_u16()
+            i += 2
+        } else if a == "--workers" && i + 1 < args.len() {
+            let w = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if w == 0 || w > 256 {
+                fail std.Malformed { at: i }
+            }
+            workers = w
+            i += 2
+        } else {
+            let (h, p) = protocol.split_host_port(a)?
+            host = h
+            port = p
+            i += 1
+        }
+    }
+
+    CliConfig { host, port, workers, show_help }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let cfg_res = try parse_cli(args)
+    let cfg = match move cfg_res {
+        .Ok(c) => c
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Uso: server [--host IP] [--port PORTA] [--workers N]")
+            return 2
+        }
+    }
+    if cfg.show_help {
+        let _ = try std.sys.Stdio.write_out(
+            "ShareBlood Relay Server\nUso: server [--host 0.0.0.0] [--port 7878] [--workers 32]\n"
+        )
+        return 0
+    }
+
+    let addr_str = "${cfg.host}:${cfg.port}"
+    let addr_res = try protocol.parse_server_addr(addr_str)
+    let addr = match move addr_res {
+        .Ok(a) => a
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Endereco invalido: $addr_str")
+            return 2
+        }
+    }
+
+    let listener_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })
+    let listener = match move listener_res {
+        .Ok(l) => l
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Falha ao escutar em $addr_str: ${e.path}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let _ = try std.sys.Stdio.write_out("ShareBlood server escutando em $addr_str (workers=${cfg.workers})\n")
+
+    provide { std.tasks.PoolTasks } {
+        let run_res = try serve_listener(listener, cfg.workers, true)
+        if run_res is .Err(_) {
+            std.sys.Stdio.eprintln("Erro interno no servidor")
+            return 1
+        }
+    }
+    0
+}

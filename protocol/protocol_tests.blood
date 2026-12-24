@@ -1,0 +1,104 @@
+namespace protocol
+
+test "generate and format share code" {
+    let code = generate_code(b"\x00\x01\x02\x1f\x20\x21")
+    assert code.len() == 6
+    assert code == "ABC9AB"
+    assert format_code(code) == "ABC-9AB"
+}
+
+test "normalize share code accepts lowercase, spaces and hyphens" {
+    assert normalize_code("  k7m-4px \n")? == "K7M4PX"
+    assert normalize_code("a1b2c3")? == "A1B2C3"
+    assert normalize_code("ab-cd-ef")? == "ABCDEF"
+}
+
+test "normalize share code rejects invalid length or symbols" {
+    let short = try normalize_code("ABC")
+    assert short.is_err()
+    let long = try normalize_code("ABCDEFG")
+    assert long.is_err()
+    let bad = try normalize_code("ABC!23")
+    assert bad.is_err()
+}
+
+test "round-trip all message variants" {
+    let out = std.bytes.Bytes.new()
+    encode(.HelloHost, mut out)
+    encode(.RoomCreated { code: "K7M4PX" }, mut out)
+    encode(.JoinRoom { code: "K7M4PX" }, mut out)
+    encode(.Joined { code: "K7M4PX", viewers: 3 }, mut out)
+    let frame_data: Vec<u8> = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+    encode(.Frame { seq: 42, width: 1280, height: 720, codec: CODEC_JPEG, data: frame_data }, mut out)
+    encode(.ViewerCount { count: 5 }, mut out)
+    encode(.StopShare, mut out)
+    encode(.Error { code: ERR_ROOM_NOT_FOUND, message: "sala nao encontrada" }, mut out)
+    encode(.Ping { nonce: 9999 }, mut out)
+    encode(.Pong { nonce: 9999 }, mut out)
+
+    let pos: u64 = 0
+    let count: u64 = 0
+    loop {
+        if pos >= out.len() {
+            break
+        }
+        let step = try_decode(out.view_range(pos, out.len()))?
+        match move step {
+            .NeedMore => assert false
+            .Ready { msg, consumed } => {
+                pos += consumed
+                if count == 0 { assert msg is .HelloHost }
+                if count == 1 {
+                    let .RoomCreated { code } = msg else { assert false; return }
+                    assert code == "K7M4PX"
+                }
+                if count == 3 {
+                    let .Joined { code, viewers } = msg else { assert false; return }
+                    assert code == "K7M4PX" && viewers == 3
+                }
+                if count == 4 {
+                    let .Frame { seq, width, height, codec, data } = msg else { assert false; return }
+                    assert seq == 42 && width == 1280 && height == 720 && codec == CODEC_JPEG && data.len() == 10
+                }
+                if count == 5 {
+                    let .ViewerCount { count: c } = msg else { assert false; return }
+                    assert c == 5
+                }
+                if count == 7 {
+                    let .Error { code, message } = msg else { assert false; return }
+                    assert code == ERR_ROOM_NOT_FOUND && message == "sala nao encontrada"
+                }
+                count += 1
+            }
+        }
+    }
+    assert count == 10
+}
+
+test "partial stream waits until full packet arrives" {
+    let pkt = encode_bytes(.ViewerCount { count: 7 })
+    assert pkt.len() == 12
+    for cut in 0..pkt.len() {
+        let step = try_decode(pkt.view_range(0, cut))?
+        assert step is .NeedMore
+    }
+    let done = try_decode(pkt)?
+    assert done is .Ready { .. }
+}
+
+test "bad magic fails with BadMagic" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("XX\x01\x00\x00\x00\x00\x00")
+    let res = try try_decode(bad)
+    match res {
+        .Err(.BadMagic) => assert true
+        _ => assert false
+    }
+}
+
+test "parse_server_addr handles host and default port" {
+    let a = parse_server_addr("localhost")?
+    assert a.port() == DEFAULT_PORT
+    let b = parse_server_addr("127.0.0.1:9000")?
+    assert b.port() == 9000
+}
