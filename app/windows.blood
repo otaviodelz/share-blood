@@ -152,8 +152,55 @@ pub fn parse_hyprland_clients(json_bytes: [u8]) -> Vec<WindowEntry> fails { std.
     out
 }
 
-/// Queries the running Hyprland compositor for open windows via `hyprctl clients -j`.
-pub fn list_open_windows() -> Vec<WindowEntry> needs { std.sys.Process } {
+/// Queries Hyprland directly over its Unix IPC socket in pure Blood (zero subprocess!).
+priv fn query_hyprland_ipc(runtime_dir: Option<str>, sig: Option<str>) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Unix } {
+    let .Some(rdir) = runtime_dir else { return .None }
+    let .Some(hsig) = sig else { return .None }
+    if rdir.is_empty() || hsig.is_empty() {
+        return .None
+    }
+    let sock_path = "$rdir/hypr/$hsig/.socket.sock"
+    let fd_res = try std.sys.Unix.connect(sock_path)
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("j/clients")
+    if (try protocol.write_all(fd, req)).is_err() {
+        return .None
+    }
+    let resp = std.bytes.Bytes.with_capacity(16384)
+    loop {
+        let got_res = try std.sys.Net.recv_upto(fd, mut resp, 32768)
+        match move got_res {
+            .Ok(0) => break
+            .Ok(_) => {
+                if resp.len() > 2_000_000 {
+                    break
+                }
+            }
+            .Err(_) => return .None
+        }
+    }
+    if resp.is_empty() {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move resp))
+}
+
+/// Queries the running Hyprland compositor for open windows via direct Unix IPC socket
+/// (falling back to `hyprctl clients -j` only if the socket path is unavailable).
+pub fn list_open_windows(runtime_dir: Option<str>, sig: Option<str>) -> Vec<WindowEntry> needs { std.sys.Net, std.sys.Process, std.sys.Unix } {
+    if query_hyprland_ipc(runtime_dir, sig) is .Some(ipc_bytes) {
+        let parsed = try parse_hyprland_clients(ipc_bytes)
+        if parsed is .Ok(list) {
+            return list
+        }
+    }
+
     let cmd = std.sys.Command {
         program: "hyprctl"
         args: ["clients", "-j"]

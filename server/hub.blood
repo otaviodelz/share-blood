@@ -2,42 +2,104 @@ namespace server
 
 pub const MAX_GOP_FRAMES: u64 = 128
 
-/// One pre-encoded wire packet inside an active H.264 GOP ring.
-pub struct GopPacket {
+/// One pre-encoded wire packet inside an active H.264 GOP ring, zero-copy shared across viewers.
+pub linear struct GopPacket {
     pub seq: u64
-    pub packet: Vec<u8>
+    pub packet: Shared<Vec<u8>>
+}
+
+priv fn release_gop_packet(move gp: GopPacket) {
+    let GopPacket { packet, .. } = move gp
+    Shared.release(move packet)
+}
+
+priv fn release_opt_packet(move opt: Option<Shared<Vec<u8>>>) {
+    match move opt {
+        .Some(p) => Shared.release(move p)
+        .None => ()
+    }
+}
+
+priv fn drain_gop(mut gop: Vec<GopPacket>) {
+    while (try gop.pop_linear()).ok() is .Some(gp) {
+        release_gop_packet(move gp)
+    }
 }
 
 /// State of a single active or recently closed screen-share room.
-pub struct Room {
+pub linear struct Room {
     pub code: str
     pub active: bool
     pub viewer_count: u32
     pub frame_seq: u64
-    pub frame_packet: Vec<u8>
+    pub single_packet: Option<Shared<Vec<u8>>>
     pub gop: Vec<GopPacket>
+    pub notify: Shared<std.sync.WaitFlag>
 }
 
-/// Snapshot returned to a viewer polling a room.
-pub enum ViewerPoll {
+priv fn release_room(move room: Room) {
+    let Room { single_packet, gop, notify, .. } = move room
+    release_opt_packet(move single_packet)
+    Vec.drain_with(move gop) { move gp =>
+        release_gop_packet(move gp)
+    }
+    notify.with({ f => f.notify_all() })
+    Shared.release(move notify)
+}
+
+priv fn pulse_room_notify(mut room: Room) {
+    let next_flag = Shared.new(std.sync.WaitFlag.new())
+    let prev = std.mem.replace(mut room.notify, move next_flag)
+    prev.with({ f => f.notify_all() })
+    Shared.release(move prev)
+}
+
+/// Snapshot returned to a viewer polling a room (zero-copy packet share + event WaitFlag).
+pub linear enum ViewerPoll {
     Active {
         viewers: u32
         frame_seq: u64
-        frame_packet: Option<Vec<u8>>
+        frame_packet: Option<Shared<Vec<u8>>>
+        wait_flag: Shared<std.sync.WaitFlag>
     }
     Closed
 }
 
+pub fn ViewerPoll.release(move p: ViewerPoll) {
+    match move p {
+        .Active { frame_packet, wait_flag, .. } => {
+            release_opt_packet(move frame_packet)
+            Shared.release(move wait_flag)
+        }
+        .Closed => ()
+    }
+}
+
 /// In-memory room registry protected by a mutex in the server.
-pub struct Hub {
-    rooms: std.SecureMap<str, Room>
+/// Uses HashDoS-safe SecureMap<str, u64> -> O(1) linear slot vector for zero-copy Shared fan-out.
+pub linear struct Hub {
+    index: std.SecureMap<str, u64>
+    slots: Vec<Option<Room>>
+    free_slots: Vec<u64>
     total_rooms_created: u64 = 0
 }
 
 pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
     Hub {
-        rooms: std.SecureMap.new<str, Room>()?
+        index: std.SecureMap.new<str, u64>()?
+        slots: Vec.new_linear<Option<Room>>()
+        free_slots: []
         total_rooms_created: 0
+    }
+}
+
+pub fn Hub.close(move hub: Hub) {
+    let Hub { slots, .. } = move hub
+    Vec.drain_with(move slots) { move opt =>
+        match move opt {
+            .Some(r) => release_room(move r)
+            .None => ()
+        }
     }
 }
 
@@ -46,16 +108,32 @@ pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std
     loop (attempt: u64 = 0) {
         let rand_bytes = std.sys.Random.bytes(6)?
         let code = protocol.generate_code(rand_bytes)
-        if !hub.rooms.contains(code) || attempt > 64 {
+        if !hub.index.contains(code) || attempt > 64 {
             let room = Room {
                 code: code.clone()
                 active: true
                 viewer_count: 0
                 frame_seq: 0
-                frame_packet: []
-                gop: []
+                single_packet: .None
+                gop: Vec.new_linear<GopPacket>()
+                notify: Shared.new(std.sync.WaitFlag.new())
             }
-            hub.rooms.insert(move code.clone(), move room)
+            let slot: u64 = match (try hub.free_slots.pop()).ok() {
+                .Some(free_idx) => {
+                    let prev = std.mem.replace(mut hub.slots[free_idx], .Some(move room))
+                    match move prev {
+                        .Some(old) => release_room(move old)
+                        .None => ()
+                    }
+                    free_idx
+                }
+                .None => {
+                    let idx = hub.slots.len()
+                    hub.slots.push_linear(.Some(move room))
+                    idx
+                }
+            }
+            hub.index.insert(code.clone(), slot)
             hub.total_rooms_created += 1
             return code
         }
@@ -65,110 +143,176 @@ pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std
 
 /// Registers a viewer in an active room and returns the updated viewer count.
 pub fn Hub.join_room(mut hub: Hub, code: str) -> Option<u32> {
-    let cur = hub.rooms.remove(code)
-    let .Some(room) = cur else {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return .None
+    }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else {
         return .None
     }
     if !room.active {
-        hub.rooms.insert(move room.code.clone(), move room)
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none {
+            .Some(r) => release_room(move r)
+            .None => ()
+        }
         return .None
     }
-    let next_count = room.viewer_count + 1
-    let updated = Room { viewer_count: next_count, ..room }
-    hub.rooms.insert(move updated.code.clone(), move updated)
+    room.viewer_count += 1
+    let next_count = room.viewer_count
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none {
+        .Some(r) => release_room(move r)
+        .None => ()
+    }
     .Some(next_count)
 }
 
 /// Removes a viewer from a room, deleting closed rooms once the last viewer leaves.
 pub fn Hub.leave_room(mut hub: Hub, code: str) {
-    let cur = hub.rooms.remove(code)
-    let .Some(room) = cur else {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
         return
     }
-    let next_count: u32 = if room.viewer_count > 0 { room.viewer_count - 1 } else { 0 }
-    if !room.active && next_count == 0 {
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else {
         return
     }
-    let updated = Room { viewer_count: next_count, ..room }
-    hub.rooms.insert(move updated.code.clone(), move updated)
+    if room.viewer_count > 0 {
+        room.viewer_count -= 1
+    }
+    if !room.active && room.viewer_count == 0 {
+        let _ = hub.index.remove(code)
+        hub.free_slots.push(slot)
+        release_room(move room)
+        return
+    }
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none {
+        .Some(r) => release_room(move r)
+        .None => ()
+    }
 }
 
-/// Publishes a pre-encoded frame packet to a room and returns the current viewer count.
-/// For H.264 streams, maintains the current GOP starting at the latest keyframe so late-joining
-/// viewers receive an immediate IDR keyframe followed by in-order delta frames.
+/// Publishes a pre-encoded frame packet to a room (zero-copy Shared<Vec<u8>> fan-out),
+/// immediately waking all waiting viewers via WaitFlag.
 pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8>) -> Option<u32> {
-    let cur = hub.rooms.remove(code)
-    let .Some(room) = cur else {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return .None
+    }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else {
         return .None
     }
     if !room.active {
-        hub.rooms.insert(move room.code.clone(), move room)
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none {
+            .Some(r) => release_room(move r)
+            .None => ()
+        }
         return .None
     }
+
     let viewers = room.viewer_count
-    let next_seq = room.frame_seq + 1
-    let gop = room.gop
-    let single_pkt: Vec<u8> = []
+    room.frame_seq += 1
+    let next_seq = room.frame_seq
+    let shared_pkt = Shared.new(move packet)
 
     if codec == protocol.CODEC_H264_KEY {
-        gop.clear()
-        gop.push(GopPacket { seq: next_seq, packet: move packet })
+        drain_gop(mut room.gop)
+        let old_single = std.mem.replace(mut room.single_packet, .None)
+        release_opt_packet(move old_single)
+        room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
     } else if codec == protocol.CODEC_H264_DELTA {
-        if !gop.is_empty() && gop.len() < MAX_GOP_FRAMES {
-            gop.push(GopPacket { seq: next_seq, packet: move packet })
+        if !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
+            room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
+        } else {
+            Shared.release(move shared_pkt)
         }
     } else {
-        gop.clear()
-        single_pkt = move packet
+        drain_gop(mut room.gop)
+        let old_single = std.mem.replace(mut room.single_packet, .Some(move shared_pkt))
+        release_opt_packet(move old_single)
     }
 
-    let updated = Room {
-        frame_seq: next_seq
-        frame_packet: move single_pkt
-        gop: move gop
-        ..room
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none {
+        .Some(r) => release_room(move r)
+        .None => ()
     }
-    hub.rooms.insert(move updated.code.clone(), move updated)
     .Some(viewers)
 }
 
 /// Returns the current viewer count for an active room without publishing a frame.
 pub fn Hub.viewer_count(hub: Hub, code: str) -> Option<u32> {
-    let room = hub.rooms.get_view(code)
-    if room is .Some(r) {
-        if r.active { .Some(r.viewer_count) } else { .None }
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return .None
+    }
+    let slot = slot_v.to_owned()
+    if hub.slots[slot] is .Some(r) && r.active {
+        .Some(r.viewer_count)
     } else {
         .None
     }
 }
 
-/// Marks a room closed so viewers receive StopShare; removes immediately if no viewers remain.
+/// Marks a room closed and wakes all waiting viewers so they receive StopShare immediately.
 pub fn Hub.close_room(mut hub: Hub, code: str) {
-    let cur = hub.rooms.remove(code)
-    let .Some(room) = cur else {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return
+    }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else {
         return
     }
     if room.viewer_count == 0 {
+        let _ = hub.index.remove(code)
+        hub.free_slots.push(slot)
+        release_room(move room)
         return
     }
-    let updated = Room {
-        active: false
-        frame_packet: []
-        gop: []
-        ..room
+    room.active = false
+    let old_single = std.mem.replace(mut room.single_packet, .None)
+    release_opt_packet(move old_single)
+    drain_gop(mut room.gop)
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none {
+        .Some(r) => release_room(move r)
+        .None => ()
     }
-    hub.rooms.insert(move updated.code.clone(), move updated)
 }
 
 /// Polls the room state for a viewer that has already received up to `last_seq`.
+/// Returns an O(1) Shared<Vec<u8>> handle (zero copy!) and a WaitFlag to sleep without polling.
 pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
-    let room = hub.rooms.get_view(code)
-    let .Some(r) = room else {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return .Closed
+    }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() {
+        return .Closed
+    }
+    let .Some(r) = hub.slots[slot] else {
         return .Closed
     }
     if !r.active {
         return .Closed
     }
+
+    let wf = r.notify.share()
 
     // H.264 GOP mode: deliver keyframe first for new/behind viewers, then consecutive deltas.
     if !r.gop.is_empty() {
@@ -180,13 +324,15 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
                 viewers: r.viewer_count
                 frame_seq: last_seq
                 frame_packet: .None
+                wait_flag: move wf
             }
         }
         if last_seq < first_seq {
             return .Active {
                 viewers: r.viewer_count
                 frame_seq: first_seq
-                frame_packet: .Some(r.gop[0].packet.clone())
+                frame_packet: .Some(r.gop[0].packet.share())
+                wait_flag: move wf
             }
         }
         let next_idx = (last_seq - first_seq) + 1
@@ -195,19 +341,25 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
             return .Active {
                 viewers: r.viewer_count
                 frame_seq: entry.seq
-                frame_packet: .Some(entry.packet.clone())
+                frame_packet: .Some(entry.packet.share())
+                wait_flag: move wf
             }
         }
         return .Active {
             viewers: r.viewer_count
             frame_seq: last_seq
             frame_packet: .None
+            wait_flag: move wf
         }
     }
 
-    // Single-frame mode (JPEG / RGBA): always jump directly to the latest frame.
-    let pkt: Option<Vec<u8>> = if r.frame_seq > last_seq && !r.frame_packet.is_empty() {
-        .Some(r.frame_packet.clone())
+    // Single-frame mode (JPEG / RGBA): jump directly to the latest frame.
+    let pkt: Option<Shared<Vec<u8>>> = if r.frame_seq > last_seq {
+        if r.single_packet is .Some(sp) {
+            .Some(sp.share())
+        } else {
+            .None
+        }
     } else {
         .None
     }
@@ -215,10 +367,11 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
         viewers: r.viewer_count
         frame_seq: r.frame_seq
         frame_packet: move pkt
+        wait_flag: move wf
     }
 }
 
 /// Number of currently tracked rooms.
 pub fn Hub.active_room_count(hub: Hub) -> u64 {
-    hub.rooms.len()
+    hub.index.len()
 }

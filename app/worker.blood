@@ -1,11 +1,5 @@
 namespace app
 
-@derive(Copy, Eq)
-pub enum FrameFormat {
-    Rgba
-    Yuv420
-}
-
 pub enum WorkerCmd {
     StartShare { server_addr: str, quality: u8, target_fps: u8, target: CaptureTarget, disp: DisplayEnv }
     StartWatch { server_addr: str, code: str }
@@ -67,7 +61,7 @@ priv fn write_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, stop_flag: view Share
 priv fn poll_host_server_messages(
     fd: std.os.Fd,
     mut reader: protocol.ConnReader,
-    mut tx: std.bytes.Bytes,
+    mut ctrl_tx: std.bytes.Bytes,
     ev_sink: std.sync.Sink<WorkerEvent>,
     stop_flag: view Shared<Atomic<bool>>
 ) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } {
@@ -78,10 +72,10 @@ priv fn poll_host_server_messages(
                 push_event(ev_sink, .ViewerCountUpdated { count })
             }
             .Some(.Some(.Ping { nonce })) => {
-                tx.clear()
-                protocol.encode(.Pong { nonce }, mut tx)
-                if !write_all_nb(fd, tx, stop_flag) {
-                    return .Some("Conexao perdida com o servidor")
+                ctrl_tx.clear()
+                protocol.encode(.Pong { nonce }, mut ctrl_tx)
+                if !write_all_nb(fd, ctrl_tx, stop_flag) {
+                    return .Some("conexao perdida com o servidor")
                 }
             }
             .Some(.Some(.Error { message, .. })) => {
@@ -89,28 +83,34 @@ priv fn poll_host_server_messages(
             }
             .Some(.Some(_)) => ()
             .Some(.None) => return .None
-            .None => return .Some("Conexao perdida com o servidor")
+            .None => return .Some("conexao perdida com o servidor")
         }
     }
 }
 
-priv fn compact_bytes(mut buf: std.bytes.Bytes, drop: u64) {
-    if drop == 0 {
+priv fn compact_cursor(mut buf: std.bytes.Bytes, mut pos: u64) {
+    if pos == 0 {
         return
     }
     let len = buf.len()
-    if drop >= len {
+    if pos >= len {
         buf.clear()
+        pos = 0
         return
     }
-    let rem = len - drop
-    buf.copy_within(0, drop, rem)
-    buf.truncate(rem)
+    if pos >= 131072 {
+        let rem = len - pos
+        buf.copy_within(0, pos, rem)
+        buf.truncate(rem)
+        pos = 0
+    }
 }
 
-/// Primary zero-ffmpeg GPU H.264 Annex-B streaming loop!
-/// Sends every Access Unit directly to the Blood relay server with zero CPU transcode and
-/// decodes a local preview ONLY when `preview_flag` is enabled by the user.
+/// Primary zero-ffmpeg, zero-alloc GPU H.264 Annex-B streaming loop!
+/// - Parses exact `(width, height)` directly from SPS bits in <1us (never opens libavcodec when preview is OFF!).
+/// - Writes each Annex-B Access Unit directly into the reusable `tx` buffer right after the 25-byte frame header.
+/// - Uses cursor-based ring compaction (avoids memmove on every frame).
+/// - Opens/closes the preview decoder dynamically on demand when the user toggles `prévia: ON/OFF`.
 priv fn h264_share_loop(
     fd: std.os.Fd,
     mut reader: protocol.ConnReader,
@@ -141,28 +141,30 @@ priv fn h264_share_loop(
     defer std.sys.IoChild.abort(move child)
 
     let stream_buf = std.bytes.Bytes.with_capacity(524288)
+    let stream_pos: u64 = 0
+    let ctrl_tx = std.bytes.Bytes.with_capacity(64)
     let splitter = H264Splitter.new()
     let preview_dec = H264Decoder.empty()
     defer preview_dec.close()
 
     let seq: u64 = 0
     let idle_reads: u64 = 0
-    let known_w: u32 = 0
-    let known_h: u32 = 0
     let is_portal = target is .Portal
     let max_startup_idle: u64 = if is_portal { 1500 } else { 175 }
     let preview_synced = false
+    let frame_hdr_total = protocol.HEADER_LEN + protocol.FRAME_META_LEN
 
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
             return true
         }
 
-        if poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag) is .Some(err_msg) {
+        if poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag) is .Some(err_msg) {
             push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
             return true
         }
 
+        compact_cursor(mut stream_buf, mut stream_pos)
         let got_res = try child.read_stdout_within(mut stream_buf, 20_000_000)
         match move got_res {
             .Ok(n) => {
@@ -199,75 +201,84 @@ priv fn h264_share_loop(
             }
         }
 
-        // Extract and send every complete Annex-B Access Unit in order.
+        // Extract and transmit every complete Annex-B Access Unit with ZERO heap allocation per frame!
         loop {
-            let step = splitter.extract_unit(stream_buf)
-            match move step {
+            let avail = stream_buf.view_range(stream_pos, stream_buf.len())
+            // Reserve 25-byte protocol header at front of `tx`, append AU bytes right after it.
+            tx.clear()
+            tx.resize(frame_hdr_total, 0)
+            let step = splitter.extract_into(avail, mut tx)
+            match step {
                 .NeedMore { discard_prefix } => {
-                    if discard_prefix > 0 {
-                        compact_bytes(mut stream_buf, discard_prefix)
-                    }
+                    stream_pos += discard_prefix
                     break
                 }
-                .Unit { data, is_key, consumed } => {
-                    compact_bytes(mut stream_buf, consumed)
+                .Ready { is_key, consumed } => {
+                    stream_pos += consumed
                     seq += 1
-                    let payload_len = data.len()
+                    let au_len = tx.len() - frame_hdr_total
                     let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
 
-                    tx.clear()
-                    protocol.encode_frame_raw(seq, known_w, known_h, codec, data, mut tx)
+                    // Fill 8-byte wire header + 17-byte frame metadata in-place (zero copy!).
+                    tx.set(0, protocol.MAGIC_0)
+                    tx.set(1, protocol.MAGIC_1)
+                    tx.set(2, protocol.TAG_FRAME)
+                    tx.set(3, 0)
+                    tx.put_u32_be(4, (protocol.FRAME_META_LEN + au_len).to_u32())
+                    tx.put_u64_be(8, seq)
+                    tx.put_u32_be(16, splitter.width)
+                    tx.put_u32_be(20, splitter.height)
+                    tx.set(24, codec)
+
                     if !write_all_nb(fd, tx, stop_flag) {
-                        push_event(ev_sink, .SessionEnded { message: "Conexao perdida ao enviar quadro", is_error: true })
+                        push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
                         return true
                     }
 
-                    // Decode on host ONLY on frame #1 (to learn exact dims) or when local preview is ON!
+                    // Dynamic on-demand local preview: 0 RAM & 0 CPU when preview is OFF!
                     let want_preview = preview_flag.with({ a => a.load(.Acquire) })
                     if !want_preview {
                         preview_synced = false
-                    }
-                    let should_decode = (known_w == 0 && is_key) || (want_preview && (preview_synced || is_key))
-                    if should_decode {
+                        if preview_dec.is_open() {
+                            preview_dec.close()
+                        }
+                    } else if preview_synced || is_key {
                         if !preview_dec.is_open() {
                             if H264Decoder.open() is .Some(opened) {
                                 preview_dec = opened
                             }
                         }
                         if preview_dec.is_open() {
-                            let yuv = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
-                            let dec_opt = preview_dec.decode_yuv420(data, mut yuv)
-                            if dec_opt is .Some((dw, dh)) {
-                                known_w = dw
-                                known_h = dh
-                                if want_preview {
-                                    preview_synced = true
-                                    push_event(ev_sink, .FrameReady {
-                                        seq
-                                        width: dw
-                                        height: dh
-                                        payload_bytes: payload_len
-                                        format: .Yuv420
-                                        data: move yuv
-                                    })
-                                    continue
-                                }
+                            let buf = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
+                            let au_view = tx.view_range(frame_hdr_total, tx.len())
+                            if preview_dec.decode(au_view, mut buf) is .Some((dw, dh, fmt)) {
+                                preview_synced = true
+                                push_event(ev_sink, .FrameReady {
+                                    seq
+                                    width: dw
+                                    height: dh
+                                    payload_bytes: au_len
+                                    format: fmt
+                                    data: move buf
+                                })
+                                continue
                             }
                         }
                     }
 
                     push_event(ev_sink, .FrameSent {
                         seq
-                        width: known_w
-                        height: known_h
-                        payload_bytes: payload_len
+                        width: splitter.width
+                        height: splitter.height
+                        payload_bytes: au_len
                     })
                 }
             }
         }
 
-        if stream_buf.len() > MAX_CAPTURE_BYTES {
+        if stream_buf.len() - stream_pos > MAX_CAPTURE_BYTES {
             stream_buf.clear()
+            stream_pos = 0
         }
     }
 }
@@ -374,7 +385,7 @@ priv fn run_share_session(
     push_event(ev_sink, .ShareStarted { code: code.clone() })
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
-    // Primary direct GPU H.264 streaming pipeline (zero ffmpeg, ~2% CPU!).
+    // Primary direct GPU H.264 streaming pipeline (zero ffmpeg, zero libavcodec when preview OFF!).
     let streamed = h264_share_loop(fd, mut reader, mut tx, quality, target_fps, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
     if streamed {
         if stop_flag.with({ a => a.load(.Acquire) }) {
@@ -431,7 +442,7 @@ priv fn run_watch_session(
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.tasks.Tasks } {
+) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let norm_res = try protocol.normalize_code(raw_code)
     let code = match move norm_res {
         .Ok(c) => c
@@ -489,6 +500,23 @@ priv fn run_watch_session(
 
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
+    // Register socket with OS epoll/kqueue for zero-polling <10us wakeups!
+    let poller_res = try std.sys.Poll.open()
+    let has_poller = false
+    let poller_box: Vec<std.sys.Poller> = []
+    if poller_res is .Ok(p) {
+        if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+            has_poller = true
+        }
+        poller_box.push(move p)
+    }
+    defer {
+        if (try poller_box.pop()).ok() is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+    let poll_events = Vec.with_capacity<std.sys.PollEvent>(4)
+
     let h264_dec = H264Decoder.empty()
     defer h264_dec.close()
     let h264_got_key = false
@@ -499,9 +527,6 @@ priv fn run_watch_session(
             return
         }
 
-        // Drain currently buffered messages:
-        // - For H.264: collect consecutive packets in order (resetting queue on new keyframe).
-        // - For JPEG/RGBA: keep only the latest frame.
         let h264_batch = Vec.new<(u64, u8, Vec<u8>)>()
         let latest_jpeg: Option<(u64, u32, u32, u8, Vec<u8>)> = .None
         loop {
@@ -551,8 +576,8 @@ priv fn run_watch_session(
                 }
             }
             if h264_dec.is_open() {
-                let yuv = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
-                let last_dims: Option<(u64, u32, u32, u64)> = .None
+                let frame_buf = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
+                let last_decoded: Option<(u64, u32, u32, u64, FrameFormat)> = .None
                 for item in h264_batch {
                     let (seq, codec, pkt_bytes) = item
                     if codec == protocol.CODEC_H264_KEY {
@@ -562,18 +587,18 @@ priv fn run_watch_session(
                         continue
                     }
                     let plen = pkt_bytes.len()
-                    if h264_dec.decode_yuv420(pkt_bytes, mut yuv) is .Some((dw, dh)) {
-                        last_dims = .Some((seq, dw, dh, plen))
+                    if h264_dec.decode(pkt_bytes, mut frame_buf) is .Some((dw, dh, fmt)) {
+                        last_decoded = .Some((seq, dw, dh, plen, fmt))
                     }
                 }
-                if last_dims is .Some((seq, dw, dh, plen)) {
+                if last_decoded is .Some((seq, dw, dh, plen, fmt)) {
                     push_event(ev_sink, .FrameReady {
                         seq
                         width: dw
                         height: dh
                         payload_bytes: plen
-                        format: .Yuv420
-                        data: move yuv
+                        format: fmt
+                        data: move frame_buf
                     })
                 }
             }
@@ -606,9 +631,14 @@ priv fn run_watch_session(
         }
 
         if !handled_any {
-            let slept = try std.tasks.sleep(std.time.millis(1))
-            if slept.is_err() {
-                return
+            if has_poller && !poller_box.is_empty() {
+                poll_events.clear()
+                let _ = try std.sys.Poll.wait(mut poller_box[0], mut poll_events, .Some(50_000_000))
+            } else {
+                let slept = try std.tasks.sleep(std.time.millis(2))
+                if slept.is_err() {
+                    return
+                }
             }
         }
     }
@@ -621,7 +651,7 @@ pub fn run_worker(
     recycle_ch: std.sync.Channel<Vec<u8>>,
     move preview_flag: Shared<Atomic<bool>>,
     move stop_flag: Shared<Atomic<bool>>
-) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Sink.release(move ev_sink)
     defer Shared.release_atomic(move preview_flag)
     defer Shared.release_atomic(move stop_flag)

@@ -170,11 +170,11 @@ test "parse_hyprland_clients filters hidden/own windows and sorts by workspace" 
     assert wins[1].grim_geometry() == "1280,26 1280x707"
 }
 
-test "H264Splitter extracts self-contained keyframe and delta access units" {
+test "H264Splitter extracts self-contained keyframe and delta access units zero-alloc" {
     let stream = std.bytes.Bytes.new()
-    // AU 1: SPS (0x67) + PPS (0x68) + IDR (0x65)
-    stream.push_bytes(b"\x00\x00\x00\x01\x67\x42\x00\x1f")
-    stream.push_bytes(b"\x00\x00\x00\x01\x68\xce\x3c\x80")
+    // Real 1280x720 High-profile SPS captured from VAAPI + PPS + IDR
+    stream.push_bytes(b"\x00\x00\x00\x01\x67\x64\x0c\x20\xac\x2b\x40\x28\x02\xdd\x35\x01\x01\x01\x40\x00\x00\x03\x00\x40\x00\x00\x1e\x38\x98\x00\x0b\x71\xb0\x00\x16\xe3\x6b\xdc\xe0\x1e\x11\x08\xd4")
+    stream.push_bytes(b"\x00\x00\x00\x01\x68\xee\x38\xb0")
     stream.push_bytes(b"\x00\x00\x00\x01\x65\x88\x84\x01\x02")
     // AU 2: P-frame (0x41) + Filler (0x0c, should be stripped)
     stream.push_bytes(b"\x00\x00\x00\x01\x41\x9a\x22\x33")
@@ -186,21 +186,31 @@ test "H264Splitter extracts self-contained keyframe and delta access units" {
 
     let sp = H264Splitter.new()
     let pos: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(128)
 
-    let s1 = sp.extract_unit(stream.view_range(pos, stream.len()))
-    let .Unit { data: u1, is_key: k1, consumed: c1 } = s1 else { assert false; return }
-    assert k1 && u1.len() == 25
+    out.clear()
+    let s1 = sp.extract_into(stream.view_range(pos, stream.len()), mut out)
+    let .Ready { is_key: k1, consumed: c1 } = s1 else { assert false; return }
+    assert k1 && out.len() == 60
+    assert sp.width == 1280 && sp.height == 720
     pos += c1
 
-    let s2 = sp.extract_unit(stream.view_range(pos, stream.len()))
-    let .Unit { data: u2, is_key: k2, consumed: c2 } = s2 else { assert false; return }
-    assert !k2 && u2.len() == 8 // filler stripped!
+    out.clear()
+    let s2 = sp.extract_into(stream.view_range(pos, stream.len()), mut out)
+    let .Ready { is_key: k2, consumed: c2 } = s2 else { assert false; return }
+    assert !k2 && out.len() == 8
     pos += c2
 
-    let s3 = sp.extract_unit(stream.view_range(pos, stream.len()))
-    let .Unit { data: u3, is_key: k3, .. } = s3 else { assert false; return }
-    // Cached SPS (8B) + PPS (8B) + IDR (8B) = 24B!
-    assert k3 && u3.len() == 24
+    out.clear()
+    let s3 = sp.extract_into(stream.view_range(pos, stream.len()), mut out)
+    let .Ready { is_key: k3, .. } = s3 else { assert false; return }
+    // Cached SPS (43B) + PPS (8B) + IDR (8B) = 59B!
+    assert k3 && out.len() == 59
+}
+
+test "parse_sps_dimensions decodes real VAAPI H.264 High profile SPS" {
+    let sps = b"\x00\x00\x00\x01\x67\x64\x0c\x20\xac\x2b\x40\x28\x02\xdd\x35\x01\x01\x01\x40\x00\x00\x03\x00\x40\x00\x00\x1e\x38\x98\x00\x0b\x71\xb0\x00\x16\xe3\x6b\xdc\xe0\x1e\x11\x08\xd4"
+    assert parse_sps_dimensions(sps) == .Some((1280, 720))
 }
 
 test "build_h264_stream_command runs gpu-screen-recorder directly with zero ffmpeg on Wayland" {

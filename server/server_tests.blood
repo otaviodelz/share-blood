@@ -3,6 +3,7 @@ namespace server
 test "hub creates rooms, tracks viewers, publishes frames and cleans up" {
     provide { std.sys.Random.Live } {
         let hub = Hub.new()?
+        defer hub.close()
         let code = hub.create_room()?
         assert code.len() == 6
         assert hub.active_room_count() == 1
@@ -18,10 +19,14 @@ test "hub creates rooms, tracks viewers, publishes frames and cleans up" {
 
         let p1 = hub.poll_viewer(code, 0)
         match move p1 {
-            .Active { viewers, frame_seq, frame_packet } => {
+            .Active { viewers, frame_seq, frame_packet, wait_flag } => {
                 assert viewers == 2
                 assert frame_seq == 1
-                assert frame_packet.is_some()
+                match move frame_packet {
+                    .Some(pkt) => Shared.release(move pkt)
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
             }
             .Closed => assert false
         }
@@ -29,14 +34,30 @@ test "hub creates rooms, tracks viewers, publishes frames and cleans up" {
         // Same sequence returns no duplicate frame packet.
         let p2 = hub.poll_viewer(code, 1)
         match move p2 {
-            .Active { frame_packet, .. } => assert frame_packet.is_none()
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet {
+                    .Some(pkt) => {
+                        Shared.release(move pkt)
+                        assert false
+                    }
+                    .None => assert true
+                }
+                Shared.release(move wait_flag)
+            }
             .Closed => assert false
         }
 
         // Host closes while viewers are still connected -> marked Closed until last leaves.
         hub.close_room(code)
         let p3 = hub.poll_viewer(code, 1)
-        assert p3 is .Closed
+        let is_closed = match move p3 {
+            .Closed => true
+            .Active { frame_packet, wait_flag, .. } => {
+                ViewerPoll.release(.Active { viewers: 0, frame_seq: 0, frame_packet: move frame_packet, wait_flag: move wait_flag })
+                false
+            }
+        }
+        assert is_closed
         assert hub.join_room(code).is_none()
 
         hub.leave_room(code)
@@ -49,6 +70,7 @@ test "hub creates rooms, tracks viewers, publishes frames and cleans up" {
 test "hub maintains H.264 GOP from latest keyframe for late-joining viewers" {
     provide { std.sys.Random.Live } {
         let hub = Hub.new()?
+        defer hub.close()
         let code = hub.create_room()?
         assert hub.join_room(code) == .Some(1)
 
@@ -56,7 +78,16 @@ test "hub maintains H.264 GOP from latest keyframe for late-joining viewers" {
         let d0: Vec<u8> = b"D0"
         assert hub.publish_frame(code, protocol.CODEC_H264_DELTA, move d0) == .Some(1)
         let p0 = hub.poll_viewer(code, 0)
-        assert p0 is .Active { frame_packet: .None, .. }
+        match move p0 {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet {
+                    .Some(pkt) => { Shared.release(move pkt); assert false }
+                    .None => assert true
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
 
         // Keyframe + 2 deltas.
         let k1: Vec<u8> = b"KEY1"
@@ -67,28 +98,87 @@ test "hub maintains H.264 GOP from latest keyframe for late-joining viewers" {
         assert hub.publish_frame(code, protocol.CODEC_H264_DELTA, move d2) == .Some(1)
 
         // Late-joining viewer (last_seq = 0) gets KEY1 first, then DEL1, then DEL2 in order!
+        let s1: u64 = 0
         let r1 = hub.poll_viewer(code, 0)
-        let .Active { frame_seq: s1, frame_packet: .Some(pk1), .. } = r1 else { assert false; return }
-        assert pk1.view_of().eq(b"KEY1")
+        match move r1 {
+            .Active { frame_seq, frame_packet, wait_flag, .. } => {
+                s1 = frame_seq
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"KEY1") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
 
+        let s2: u64 = 0
         let r2 = hub.poll_viewer(code, s1)
-        let .Active { frame_seq: s2, frame_packet: .Some(pk2), .. } = r2 else { assert false; return }
-        assert pk2.view_of().eq(b"DEL1")
+        match move r2 {
+            .Active { frame_seq, frame_packet, wait_flag, .. } => {
+                s2 = frame_seq
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"DEL1") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
 
+        let s3: u64 = 0
         let r3 = hub.poll_viewer(code, s2)
-        let .Active { frame_seq: s3, frame_packet: .Some(pk3), .. } = r3 else { assert false; return }
-        assert pk3.view_of().eq(b"DEL2")
+        match move r3 {
+            .Active { frame_seq, frame_packet, wait_flag, .. } => {
+                s3 = frame_seq
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"DEL2") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
 
         // Caught up -> None.
         let r4 = hub.poll_viewer(code, s3)
-        assert r4 is .Active { frame_packet: .None, .. }
+        match move r4 {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet {
+                    .Some(pk) => { Shared.release(move pk); assert false }
+                    .None => assert true
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
 
         // New keyframe replaces GOP; viewer behind old GOP jumps cleanly to KEY2.
         let k2: Vec<u8> = b"KEY2"
         assert hub.publish_frame(code, protocol.CODEC_H264_KEY, move k2) == .Some(1)
         let r5 = hub.poll_viewer(code, 0)
-        let .Active { frame_packet: .Some(pk4), .. } = r5 else { assert false; return }
-        assert pk4.view_of().eq(b"KEY2")
+        match move r5 {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"KEY2") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
     }
 }
 

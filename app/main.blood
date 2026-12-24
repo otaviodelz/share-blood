@@ -75,8 +75,8 @@ priv fn stop_active_session(mut state: AppState, stop_flag: view Shared<Atomic<b
     state.fps_window_frames = 0
 }
 
-priv fn refresh_window_list(mut state: AppState) needs { std.sys.Process } {
-    state.windows = list_open_windows()
+priv fn refresh_window_list(mut state: AppState, runtime_dir: Option<str>, hypr_sig: Option<str>) needs { std.sys.Net, std.sys.Process, std.sys.Unix } {
+    state.windows = list_open_windows(runtime_dir, hypr_sig)
     if state.windows.is_empty() {
         state.selected_win = 0
         state.win_scroll = 0
@@ -150,6 +150,7 @@ priv fn upload_frame_texture(ren: u64, mut state: AppState, width: u32, height: 
         return
     }
     let sdl_fmt: u32 = match format {
+        .Nv12 => SDL_PIXELFORMAT_NV12
         .Yuv420 => SDL_PIXELFORMAT_IYUV
         .Rgba => SDL_PIXELFORMAT_RGBA32
     }
@@ -169,6 +170,20 @@ priv fn upload_frame_texture(ren: u64, mut state: AppState, width: u32, height: 
         state.tex_h = height
     }
     match format {
+        .Nv12 => {
+            let wu = width.to_u64()
+            let hu = height.to_u64()
+            let y_len = wu * hu
+            let uv_len = wu * (hu / 2)
+            if data.len() < y_len + uv_len {
+                return
+            }
+            let y_plane = data[0..y_len]
+            let uv_plane = data[y_len..(y_len + uv_len)]
+            if Sdl.update_nv_texture(state.tex, 0, y_plane, width.to_i32(), uv_plane, width.to_i32()) {
+                state.has_frame = true
+            }
+        }
         .Yuv420 => {
             let wu = width.to_u64()
             let hu = height.to_u64()
@@ -337,13 +352,15 @@ priv fn handle_click(
     win: u64,
     mut state: AppState,
     disp: DisplayEnv,
+    runtime_dir: Option<str>,
+    hypr_sig: Option<str>,
     px: f32,
     py: f32,
     now_ns: u64,
     cmd_sink: std.sync.Sink<WorkerCmd>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Sdl, std.sys.Process } {
+) needs { Sdl, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let lay = compute_layout(state.win_w, state.win_h, state.mode, state.source_tab)
 
     match state.mode {
@@ -382,7 +399,7 @@ priv fn handle_click(
                 if rect_contains(lay.src_window, px, py) {
                     state.source_tab = .Window
                     state.status_is_error = false
-                    refresh_window_list(mut state)
+                    refresh_window_list(mut state, runtime_dir, hypr_sig)
                     return
                 }
                 if rect_contains(lay.src_portal, px, py) {
@@ -391,7 +408,7 @@ priv fn handle_click(
                     return
                 }
                 if state.source_tab is .Window && rect_contains(lay.win_refresh, px, py) {
-                    refresh_window_list(mut state)
+                    refresh_window_list(mut state, runtime_dir, hypr_sig)
                     return
                 }
                 if state.source_tab is .Window && rect_contains(lay.win_list_box, px, py) {
@@ -478,12 +495,14 @@ priv fn handle_click(
 priv fn run_sdl_loop(
     cli: AppCli,
     disp: DisplayEnv,
+    runtime_dir: Option<str>,
+    hypr_sig: Option<str>,
     cmd_sink: std.sync.Sink<WorkerCmd>,
     ev_ch: std.sync.Channel<WorkerEvent>,
     recycle_sink: std.sync.Sink<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> u8 needs { Ft, Sdl, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { Ft, Sdl, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     if !Sdl.init(SDL_INIT_VIDEO) {
         std.sys.Stdio.eprintln("Falha ao inicializar SDL3 video")
         return 1
@@ -581,7 +600,7 @@ priv fn run_sdl_loop(
                 let by = ev.mouse_button_y()
                 state.mouse_x = bx
                 state.mouse_y = by
-                handle_click(win, mut state, disp, bx, by, now_ns, cmd_sink, preview_flag, stop_flag)
+                handle_click(win, mut state, disp, runtime_dir, hypr_sig, bx, by, now_ns, cmd_sink, preview_flag, stop_flag)
             } else if kind == SDL_EVENT_TEXT_INPUT && state.mode is .Idle {
                 let typed = read_cstr_lossy(ev.text_ptr(), 64)
                 if state.focus is .Server {
@@ -660,7 +679,7 @@ priv fn run_sdl_loop(
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     std.sys.Process.ignore_sigpipe()
     let cli = parse_app_cli(std.os.args())
     if cli.show_help {
@@ -674,6 +693,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
         wayland: std.sys.Env.var("WAYLAND_DISPLAY")
         x11: std.sys.Env.var("DISPLAY")
     }
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR")
+    let hypr_sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE")
 
     provide { std.tasks.PoolTasks } {
         let cmd_ch = std.sync.Channel.new<WorkerCmd>(8)
@@ -696,7 +717,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
             }
 
             provide { Ft, Sdl } {
-                exit_code = run_sdl_loop(cli, disp, cmd_sink, ev_ch, recycle_sink, preview_flag, stop_flag)
+                exit_code = run_sdl_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, stop_flag)
             }
 
             stop_flag.with({ a => a.store(true, .Release) })

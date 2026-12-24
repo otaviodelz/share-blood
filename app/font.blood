@@ -113,8 +113,8 @@ priv fn bake_font(ren: u64, ft_lib: u64, paths: [str], size_px: u32) -> FontAtla
 
     let _ = Ft.set_pixel_sizes(face, 0, size_px)
 
-    let atlas_w: u64 = 1024
-    let atlas_h: u64 = if size_px >= 32 { 1024 } else { 512 }
+    let atlas_w: u64 = 512
+    let atlas_h: u64 = if size_px >= 28 { 512 } else if size_px >= 18 { 256 } else { 256 }
     let pixels = Vec.filled<u8>(atlas_w * atlas_h * 4, 0)
     let glyphs = Vec.with_capacity<GlyphInfo>(256)
     for _ in 0u64..256 {

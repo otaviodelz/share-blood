@@ -4,6 +4,7 @@ pub const SDL_INIT_VIDEO: u32 = 0x20
 pub const SDL_WINDOW_RESIZABLE: u64 = 0x20
 pub const SDL_PIXELFORMAT_RGBA32: u32 = 0x16762004
 pub const SDL_PIXELFORMAT_IYUV: u32 = 0x56555949
+pub const SDL_PIXELFORMAT_NV12: u32 = 0x3231564e
 pub const SDL_TEXTUREACCESS_STREAMING: i32 = 1
 pub const SDL_SCALEMODE_LINEAR: i32 = 1
 pub const SDL_BLENDMODE_BLEND: u32 = 0x1
@@ -141,6 +142,14 @@ extern service Sdl {
         @ptr v_plane: [u8],
         v_pitch: i32
     ) -> bool = "SDL_UpdateYUVTexture"
+    fn update_nv_texture(
+        tex: u64,
+        rect: u64,
+        @ptr y_plane: [u8],
+        y_pitch: i32,
+        @ptr uv_plane: [u8],
+        uv_pitch: i32
+    ) -> bool = "SDL_UpdateNVTexture"
     fn render_texture(ren: u64, tex: u64, srcrect: u64, dstrect: SdlFRect) -> bool = "SDL_RenderTexture"
     fn render_texture_part(ren: u64, tex: u64, srcrect: SdlFRect, dstrect: SdlFRect) -> bool = "SDL_RenderTexture"
     fn destroy_texture(tex: u64) = "SDL_DestroyTexture"

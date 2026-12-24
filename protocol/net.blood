@@ -6,8 +6,10 @@ pub struct ConnReader {
     pos: u64 = 0
 }
 
+pub const READ_CHUNK_BYTES: u64 = 262144
+
 pub fn ConnReader.new() -> ConnReader {
-    ConnReader { buf: std.bytes.Bytes.with_capacity(65536), pos: 0 }
+    ConnReader { buf: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES), pos: 0 }
 }
 
 priv fn compact_if_needed(mut r: ConnReader) {
@@ -20,7 +22,7 @@ priv fn compact_if_needed(mut r: ConnReader) {
         r.pos = 0
         return
     }
-    if r.pos >= 65536 {
+    if r.pos >= READ_CHUNK_BYTES {
         let rem = len - r.pos
         r.buf.copy_within(0, r.pos, rem)
         r.buf.truncate(rem)
@@ -41,7 +43,7 @@ pub fn ConnReader.read_message(mut r: ConnReader, fd: std.os.Fd) -> Message need
             }
             .NeedMore => {
                 compact_if_needed(mut r)
-                let got = std.sys.Net.recv_upto(fd, mut r.buf, 65536)?
+                let got = std.sys.Net.recv_upto(fd, mut r.buf, READ_CHUNK_BYTES)?
                 if got == 0 {
                     fail .ConnectionClosed
                 }
@@ -63,7 +65,7 @@ pub fn ConnReader.try_read_message(mut r: ConnReader, fd: std.os.Fd) -> Option<M
             }
             .NeedMore => {
                 compact_if_needed(mut r)
-                let got_res = try std.sys.Net.recv_upto(fd, mut r.buf, 65536)
+                let got_res = try std.sys.Net.recv_upto(fd, mut r.buf, READ_CHUNK_BYTES)
                 match move got_res {
                     .Ok(got) => {
                         if got == 0 {
@@ -95,6 +97,14 @@ pub fn write_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } fai
         }
         continue(sent + n)
     }
+}
+
+/// Writes a byte slice completely to a blocking socket `fd` with zero copy.
+pub fn write_slice(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if bytes.is_empty() {
+        return
+    }
+    std.sys.Net.send(fd, bytes)?
 }
 
 /// Encodes `msg` into `scratch` and writes it completely to `fd`.

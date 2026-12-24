@@ -138,7 +138,6 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
 
     let last_seq: u64 = 0
     let last_viewers: u32 = initial_viewers
-    let idle_ticks: u64 = 0
 
     loop {
         if std.tasks.scope_cancelled() {
@@ -153,44 +152,55 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
                 let _ = try protocol.send_message(fd, .StopShare, mut scratch)
                 break
             }
-            .Active { viewers, frame_seq, frame_packet } => {
+            .Active { viewers, frame_seq, frame_packet, wait_flag } => {
                 let did_send = false
                 if viewers != last_viewers {
                     last_viewers = viewers
                     let res = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
                     if res.is_err() {
+                        match move frame_packet {
+                            .Some(p) => Shared.release(move p)
+                            .None => ()
+                        }
+                        Shared.release(move wait_flag)
                         break
                     }
                     did_send = true
                 }
-                if frame_packet is .Some(pkt) {
-                    last_seq = frame_seq
-                    let bytes = std.bytes.Bytes.from_vec(move pkt)
-                    let res = try protocol.write_all(fd, bytes)
-                    if res.is_err() {
-                        break
-                    }
-                    did_send = true
-                }
-                if did_send {
-                    idle_ticks = 0
-                    continue
-                } else {
-                    idle_ticks += 1
-                    // Periodic lightweight Ping every ~2s to detect dead viewers promptly.
-                    if idle_ticks >= 2000 {
-                        idle_ticks = 0
-                        let ping_res = try protocol.send_message(fd, .Ping { nonce: last_seq }, mut scratch)
-                        if ping_res.is_err() {
+                match move frame_packet {
+                    .Some(shared_pkt) => {
+                        last_seq = frame_seq
+                        let sent_ok = shared_pkt.with({ bytes =>
+                            (try protocol.write_slice(fd, bytes)).is_ok()
+                        })
+                        Shared.release(move shared_pkt)
+                        if !sent_ok {
+                            Shared.release(move wait_flag)
                             break
                         }
+                        did_send = true
+                    }
+                    .None => ()
+                }
+                if did_send {
+                    Shared.release(move wait_flag)
+                    continue
+                }
+                // Zero-polling event-driven wait: wakes immediately (<50us) on next frame/event
+                // or after 2s timeout to send a lightweight keepalive Ping.
+                let woke = wait_flag.with({ f => f.wait_cancel(.Some(2_000_000_000)) })
+                Shared.release(move wait_flag)
+                if std.tasks.scope_cancelled() {
+                    let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+                    break
+                }
+                if !woke {
+                    let ping_res = try protocol.send_message(fd, .Ping { nonce: last_seq }, mut scratch)
+                    if ping_res.is_err() {
+                        break
                     }
                 }
             }
-        }
-        let slept = try std.tasks.sleep(std.time.millis(1))
-        if slept.is_err() {
-            break
         }
     }
 }
@@ -217,7 +227,7 @@ priv fn handle_client(move fd: std.os.Fd, hub: view Shared<Mutex<Hub>>, verbose:
 }
 
 priv fn worker_loop(ch: std.sync.Channel<std.os.Fd>, move hub: Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    defer Shared.release_mutex(move hub)
+    defer Shared.release_mutex_with(move hub) { move h => h.close() }
     loop {
         let fd_res = try ch.recv()
         match move fd_res {
@@ -231,7 +241,7 @@ priv fn worker_loop(ch: std.sync.Channel<std.os.Fd>, move hub: Shared<Mutex<Hub>
 pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let hub_inner = Hub.new()?
     let hub = Shared.new_mutex(move hub_inner)
-    defer Shared.release_mutex(move hub)
+    defer Shared.release_mutex_with(move hub) { move h => h.close() }
 
     let worker_count: u64 = if workers == 0 { 1 } else { workers }
     let ch = std.sync.Channel.new<std.os.Fd>(worker_count * 2)
