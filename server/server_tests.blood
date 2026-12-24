@@ -558,3 +558,17 @@ test "host unexpected drop keeps room alive so host can reconnect with the exact
         }
     }
 }
+
+test "hub enforces default max_rooms limit of 5 simultaneous rooms" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        defer hub.close()
+        assert DEFAULT_MAX_ROOMS == 5
+        for _ in 0u64..5 {
+            assert hub.create_room_with_token()?.is_some()
+        }
+        // 6th simultaneous room must be rejected!
+        assert hub.create_room_with_token()?.is_none()
+        assert hub.active_room_count() == 5
+    }
+}

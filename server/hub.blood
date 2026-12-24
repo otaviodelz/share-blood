@@ -2,7 +2,7 @@ namespace server
 
 pub const MAX_GOP_FRAMES: u64 = 128
 pub const MAX_AUDIO_RING: u64 = 16
-pub const DEFAULT_MAX_ROOMS: u64 = 64
+pub const DEFAULT_MAX_ROOMS: u64 = 5
 pub const DEFAULT_MAX_VIEWERS: u32 = 20
 pub const HOST_RECONNECT_GRACE_NS: u64 = 30_000_000_000
 

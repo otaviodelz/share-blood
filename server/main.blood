@@ -141,7 +141,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Pol
     }
     if cfg.show_help {
         let _ = try std.sys.Stdio.write_out(
-            "ShareBlood Relay Server (TCP Controle + UDP Midia)\nUso: server [--host 0.0.0.0] [--port 7878] [--udp-port 7878|--no-udp] [--password SENHA | env SB_PASSWORD] [--max-rooms 64] [--max-viewers 20] [--workers 64]\n"
+            "ShareBlood Relay Server (TCP Controle + UDP Midia)\nUso: server [--host 0.0.0.0] [--port 7878] [--udp-port 7878|--no-udp] [--password SENHA | env SB_PASSWORD] [--max-rooms 5] [--max-viewers 20] [--workers 64]\n"
         )
         return 0
     }

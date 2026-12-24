@@ -1,15 +1,18 @@
 # /etc/systemd/system/share-blood-server.service
-# Deploy em VPS Linux (Oracle Cloud, Magalu Cloud, Hetzner, Vultr SP, etc.)
+# Deploy em VPS Linux — otimizado para Oracle Cloud Always Free (10 TB/mes)
 #
-# Instalacao:
+# Instalacao na VPS:
 #   sudo mkdir -p /opt/share-blood
 #   sudo cp share-blood-server /opt/share-blood/share-blood-server
 #   sudo chmod +x /opt/share-blood/share-blood-server
 #   sudo cp server/share-blood-server.service /etc/systemd/system/
-#   sudo nano /etc/systemd/system/share-blood-server.service   # defina SB_PASSWORD!
+#   sudo nano /etc/systemd/system/share-blood-server.service   # troque SB_PASSWORD!
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now share-blood-server
 #   journalctl -u share-blood-server -f
+#
+# Portas na Oracle Cloud (liberar no VCN Security List E no iptables da VM):
+#   7878/TCP (controle + fallback) e 7878/UDP (video/audio baixa latencia)
 
 [Unit]
 Description=ShareBlood Relay Server (TCP Control + UDP Media)
@@ -17,9 +20,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Defina uma senha forte para restringir quem pode abrir salas na sua VPS:
+# Senha obrigatoria para criar salas (impede terceiros de usarem sua VPS):
 Environment=SB_PASSWORD=troque-esta-senha
-ExecStart=/opt/share-blood/share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 32 --max-viewers 20 --workers 64
+ExecStart=/opt/share-blood/share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 5 --max-viewers 20 --workers 64
 Restart=always
 RestartSec=2
 DynamicUser=yes

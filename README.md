@@ -25,8 +25,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 # Modo aberto (teste local)
 ./share-blood-server --host 0.0.0.0 --port 7878
 
-# Modo protegido por senha (recomendado na internet)
-SB_PASSWORD="minha-senha-secreta" ./share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 32 --max-viewers 20
+# Modo protegido por senha (recomendado na internet; padrao: max 5 salas simultaneas)
+SB_PASSWORD="minha-senha-secreta" ./share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 5 --max-viewers 20
 ```
 
 Opções do servidor:
@@ -34,7 +34,7 @@ Opções do servidor:
 - `--port` (padrão `7878` — abre **TCP e UDP** na mesma porta)
 - `--udp-port N` ou `--no-udp` (controla a porta UDP separadamente ou desativa UDP)
 - `--password SENHA` ou variável de ambiente `SB_PASSWORD` (exige senha para abrir salas)
-- `--max-rooms N` (padrão `64`), `--max-viewers N` (padrão `20`), `--workers N` (padrão `64`)
+- `--max-rooms N` (padrão `5`), `--max-viewers N` (padrão `20`), `--workers N` (padrão `64`)
 
 ### 2. Aplicação desktop
 
@@ -50,28 +50,39 @@ Opções do servidor:
 
 Na barra superior durante a transmissão/visualização, o indicador **`UDP`** confirma que a mídia está trafegando por datagramas UDP de baixa latência (ou **`TCP`** caso a rede bloqueie UDP e ative o fallback automático).
 
-## Deploy em Produção numa VPS Linux (estilo binário único + `systemd`)
+## Deploy em Produção na Oracle Cloud Always Free (`systemd`, sem Docker)
 
-Recomenda-se uma VPS em **São Paulo** (ex.: Oracle Cloud Free Tier, Magalu Cloud, Vultr SP) para ping de 5–25 ms no Brasil. Diferente de WebRTC, o ShareBlood **não precisa de `-public-ip` atrás de NAT** nem de domínio/certificado para funcionar em TCP+UDP.
+Na **Oracle Cloud Always Free** (região **São Paulo**, 10 TB/mês grátis de saída), o `share-blood-server` roda com ~5 MB de RAM e ~0,3% de CPU. Diferente de WebRTC, ele **não precisa de `-public-ip`** atrás de NAT nem de domínio.
 
-### 1. Compilar binário compatível com qualquer CPU x86_64/ARM64
+### 1. Compilar o binário para a arquitetura da sua VM
 
-```sh
-# Use BLOOD_CPU=generic para rodar em qualquer VPS (mesmo VMs sem AVX2 / ARM sem dotprod):
-BLOOD_CPU=generic blood build server.main -o ./share-blood-server
-```
+- **Se a VM for x86_64 (AMD/Intel):** compile aqui ou baixe `share-blood-server-linux-x64` da GitHub Release:
+  ```sh
+  BLOOD_CPU=generic blood build server.main -o ./share-blood-server
+  ```
+- **Se a VM for ARM64 (Oracle Ampere A1 — recomendado no Free Tier):** instale `clang` + Blood (`install.sh` suporta `linux-arm64`) na própria VM e compile lá:
+  ```sh
+  sudo apt-get update && sudo apt-get install -y clang git curl
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+  export PATH="$HOME/.blood/bin:$PATH"
+  git clone https://github.com/SEU-USUARIO/share-blood.git && cd share-blood
+  blood pkg fetch
+  BLOOD_CPU=generic blood build server.main -o ./share-blood-server
+  ```
 
-### 2. Abrir porta `7878` (TCP e UDP) no firewall da VPS
+### 2. Abrir porta `7878` (TCP e UDP) em DOIS lugares na Oracle Cloud
 
-```sh
-sudo iptables -I INPUT -p tcp --dport 7878 -j ACCEPT
-sudo iptables -I INPUT -p udp --dport 7878 -j ACCEPT
-sudo netfilter-persistent save
-```
+1. **Painel da Oracle (VCN → Security List → Ingress Rules):**
+   - `0.0.0.0/0` · **TCP** · Destination Port `7878`
+   - `0.0.0.0/0` · **UDP** · Destination Port `7878`
+2. **Firewall interno da VM (`iptables`):**
+   ```sh
+   sudo iptables -I INPUT -p tcp --dport 7878 -j ACCEPT
+   sudo iptables -I INPUT -p udp --dport 7878 -j ACCEPT
+   sudo netfilter-persistent save
+   ```
 
-*(Na Oracle Cloud / AWS / GCP, libere também `7878/TCP` e `7878/UDP` na Security List / Firewall da cloud.)*
-
-### 3. Instalar como serviço `systemd`
+### 3. Instalar como serviço `systemd` (com senha + limite de 5 salas)
 
 ```sh
 sudo mkdir -p /opt/share-blood
@@ -79,12 +90,14 @@ sudo cp share-blood-server /opt/share-blood/share-blood-server
 sudo chmod +x /opt/share-blood/share-blood-server
 
 sudo cp server/share-blood-server.service /etc/systemd/system/
-sudo nano /etc/systemd/system/share-blood-server.service   # altere SB_PASSWORD!
+sudo nano /etc/systemd/system/share-blood-server.service   # troque SB_PASSWORD!
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now share-blood-server
 journalctl -u share-blood-server -f
 ```
+
+Depois, no `share-blood-app`, informe `SEU_IP_PUBLICO:7878` no campo **servidor** e a mesma senha no campo **senha** (quem assiste só precisa do IP e do código da sala!).
 
 > **Segurança em redes públicas:** o protocolo atual ainda não usa TLS nativo (a cripto/TLS da std do Blood `0.0.21` é pré-alfa não auditada). Para tráfego 100% criptografado entre amigos hoje, recomenda-se rodar a VPS e os clientes na mesma rede **Tailscale / WireGuard**.
 
