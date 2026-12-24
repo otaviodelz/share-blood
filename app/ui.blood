@@ -29,6 +29,7 @@ pub enum AppMode {
 pub enum FocusField {
     None
     Server
+    Password
     Code
 }
 
@@ -41,8 +42,10 @@ pub struct AppState {
     pub mode: AppMode = .Idle
     pub focus: FocusField = .Code
     pub server_input: str = protocol.DEFAULT_ADDR
+    pub password_input: str = ""
     pub code_input: str = ""
     pub active_code: str = ""
+    pub udp_active: bool = false
     pub active_source_label: str = "tela inteira"
     pub quality: u8 = QUALITY_BALANCED
     pub target_fps: u8 = FPS_60
@@ -111,6 +114,7 @@ pub struct Layout {
     pub tab_share: Rect
     pub tab_watch: Rect
     pub server_box: Rect
+    pub password_box: Rect
     pub code_box: Rect
     pub paste_btn: Rect
     pub src_screen: Rect
@@ -147,7 +151,9 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
     let tab_share = Rect { x: col_x, y: tab_y, w: 126.0, h: 30.0 }
     let tab_watch = Rect { x: col_x + 144.0, y: tab_y, w: 92.0, h: 30.0 }
 
-    let server_box = Rect { x: col_x, y: tab_y + 40.0, w: col_w, h: 40.0 }
+    let server_w = col_w * 0.62 - 6.0
+    let server_box = Rect { x: col_x, y: tab_y + 40.0, w: server_w, h: 40.0 }
+    let password_box = Rect { x: col_x + server_w + 12.0, y: tab_y + 40.0, w: col_w - server_w - 12.0, h: 40.0 }
     let code_box = Rect { x: col_x, y: tab_y + 116.0, w: col_w, h: 58.0 }
     let paste_btn = Rect { x: col_x + col_w - 76.0, y: tab_y + 129.0, w: 64.0, h: 32.0 }
 
@@ -223,7 +229,7 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
 
     Layout {
         col_x, col_w, hero_y,
-        tab_share, tab_watch, server_box, code_box, paste_btn,
+        tab_share, tab_watch, server_box, password_box, code_box, paste_btn,
         src_screen, src_window, src_portal, win_refresh, win_list_box,
         q_fast, q_bal, q_high, q_native,
         fps_30, fps_60, codec_lz4, codec_h264,
@@ -503,15 +509,32 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
             draw_underline_tab(mut pw, lay.tab_share, "COMPARTILHAR", s.tab is .Share, s.mouse_x, s.mouse_y)
             draw_underline_tab(mut pw, lay.tab_watch, "ASSISTIR", s.tab is .Watch, s.mouse_x, s.mouse_y)
 
+            let srv_rect = if s.tab is .Share {
+                lay.server_box
+            } else {
+                Rect { x: lay.col_x, y: lay.server_box.y, w: lay.col_w, h: lay.server_box.h }
+            }
             draw_command_input(
                 mut pw,
                 .MonoMd,
-                lay.server_box,
+                srv_rect,
                 "servidor",
                 s.server_input,
                 "127.0.0.1:7878",
                 s.focus is .Server
             )
+            if s.tab is .Share {
+                let masked = mask_password(s.password_input)
+                draw_command_input(
+                    mut pw,
+                    .MonoMd,
+                    lay.password_box,
+                    "senha",
+                    masked,
+                    "(opcional)",
+                    s.focus is .Password
+                )
+            }
 
             if s.tab is .Share {
                 let sy = lay.src_screen.y
@@ -680,8 +703,10 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 pw.draw_panel(Rect { x: bx, y: cy, w: box_w, h: 176.0 }, COL_BOX, COL_BORDER)
 
                 let codec_pill = if s.codec_mode is .BloodLz4 { "BLOOD LZ4" } else { "H.264 GPU" }
+                let proto_pill = if s.udp_active { "UDP" } else { "TCP" }
                 let next_x = draw_blood_tag(mut pw, bx + 24.0, cy + 20.0, codec_pill)
-                pw.draw_text(.MonoSm, next_x + 12.0, cy + 24.0, "transmitindo ${s.active_source_label}", COL_MUTED)
+                let next_x2 = draw_blood_tag(mut pw, next_x + 8.0, cy + 20.0, proto_pill)
+                pw.draw_text(.MonoSm, next_x2 + 12.0, cy + 24.0, "transmitindo ${s.active_source_label}", COL_MUTED)
 
                 let big_code = protocol.format_code(s.active_code)
                 pw.draw_text(.Display, bx + 24.0, cy + 56.0, big_code, COL_TEXT_BRIGHT)
@@ -710,8 +735,10 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
             if w > 960.0 {
                 let ratio = s.fps_tenths.to_f32() / 600.0
                 draw_hatched_bar(mut pw, Rect { x: 534.0, y: 23.0, w: 86.0, h: 10.0 }, ratio)
-                let v_lbl = "${s.viewers} online"
-                pw.draw_text(.MonoSm, 634.0, 22.0, v_lbl, COL_MUTED)
+                let transport_lbl = if s.udp_active { "UDP" } else { "TCP" }
+                let v_lbl = "$transport_lbl · ${s.viewers} online"
+                let tcol = if s.udp_active { COL_BLOOD_BRIGHT } else { COL_MUTED }
+                pw.draw_text(.MonoSm, 634.0, 22.0, v_lbl, tcol)
             }
 
             let fs_lbl = if s.fullscreen { "JANELA (F11)" } else { "TELA CHEIA" }
@@ -744,6 +771,18 @@ pub fn append_filtered(mut dst: str, raw: str, max_len: u64, code_only: bool) {
         }
     }
     dst = out.into_str_lossy()
+}
+
+/// Returns a bullet mask of the same character count as `pw` for password display.
+priv fn mask_password(pw: str) -> str {
+    if pw.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(pw.len())
+    for _ in 0..pw.len() {
+        out.push_byte('*')
+    }
+    out.into_str_lossy()
 }
 
 /// Drops the last ASCII/UTF-8 character from a string.

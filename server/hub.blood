@@ -1,11 +1,27 @@
 namespace server
 
 pub const MAX_GOP_FRAMES: u64 = 128
+pub const DEFAULT_MAX_ROOMS: u64 = 64
+pub const DEFAULT_MAX_VIEWERS: u32 = 20
 
-/// One pre-encoded wire packet inside an active H.264 GOP ring, zero-copy shared across viewers.
+/// One pre-encoded wire packet inside an active GOP ring, zero-copy shared across viewers.
 pub linear struct GopPacket {
     pub seq: u64
     pub packet: Shared<Vec<u8>>
+}
+
+/// One viewer's optional UDP endpoint registration inside a room.
+@derive(Copy, Eq)
+pub struct UdpPeer {
+    pub token: u64
+    pub addr: Option<std.sys.SocketAddr>
+}
+
+@derive(Copy, Eq)
+pub enum JoinResult {
+    Joined { viewers: u32, viewer_token: u64 }
+    NotFound
+    Full
 }
 
 priv fn release_gop_packet(move gp: GopPacket) {
@@ -26,12 +42,25 @@ priv fn drain_gop(mut gop: Vec<GopPacket>) {
     }
 }
 
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(8)?
+    let hi = (b[0].to_u64() << 56) | (b[1].to_u64() << 48) | (b[2].to_u64() << 40) | (b[3].to_u64() << 32)
+    let lo = (b[4].to_u64() << 24) | (b[5].to_u64() << 16) | (b[6].to_u64() << 8) | b[7].to_u64()
+    let v = hi | lo
+    if v == 0 { 1 } else { v }
+}
+
 /// State of a single active or recently closed screen-share room.
 pub linear struct Room {
     pub code: str
     pub active: bool
     pub viewer_count: u32
     pub frame_seq: u64
+    pub host_udp_token: u64
+    pub host_udp_addr: Option<std.sys.SocketAddr>
+    pub keyframe_req_seq: u64
+    pub udp_viewers: Vec<UdpPeer>
+    pub udp_reasm: protocol.UdpReassembler
     pub single_packet: Option<Shared<Vec<u8>>>
     pub gop: Vec<GopPacket>
     pub notify: Shared<std.sync.WaitFlag>
@@ -52,6 +81,30 @@ priv fn pulse_room_notify(mut room: Room) {
     let prev = std.mem.replace(mut room.notify, move next_flag)
     prev.with({ f => f.notify_all() })
     Shared.release(move prev)
+}
+
+priv fn store_packet_in_room(mut room: Room, codec: u8, move packet: Vec<u8>) {
+    room.frame_seq += 1
+    let next_seq = room.frame_seq
+    let shared_pkt = Shared.new(move packet)
+
+    if codec == protocol.CODEC_H264_KEY || codec == protocol.CODEC_TILE_KEY {
+        drain_gop(mut room.gop)
+        let old_single = std.mem.replace(mut room.single_packet, .None)
+        release_opt_packet(move old_single)
+        room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
+    } else if codec == protocol.CODEC_H264_DELTA || codec == protocol.CODEC_TILE_DELTA {
+        if !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
+            room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
+        } else {
+            Shared.release(move shared_pkt)
+        }
+    } else {
+        drain_gop(mut room.gop)
+        let old_single = std.mem.replace(mut room.single_packet, .Some(move shared_pkt))
+        release_opt_packet(move old_single)
+    }
+    pulse_room_notify(mut room)
 }
 
 /// Snapshot returned to a viewer polling a room (zero-copy packet share + event WaitFlag).
@@ -76,21 +129,34 @@ pub fn ViewerPoll.release(move p: ViewerPoll) {
 }
 
 /// In-memory room registry protected by a mutex in the server.
-/// Uses HashDoS-safe SecureMap<str, u64> -> O(1) linear slot vector for zero-copy Shared fan-out.
+/// Uses HashDoS-safe SecureMap -> O(1) linear slot vector for zero-copy Shared fan-out
+/// plus O(1) UDP session token tables for sub-millisecond UDP media forwarding.
 pub linear struct Hub {
     index: std.SecureMap<str, u64>
+    host_tokens: std.SecureMap<u64, u64>
+    viewer_tokens: std.SecureMap<u64, u64>
     slots: Vec<Option<Room>>
     free_slots: Vec<u64>
+    pub max_rooms: u64 = DEFAULT_MAX_ROOMS
+    pub max_viewers_per_room: u32 = DEFAULT_MAX_VIEWERS
     total_rooms_created: u64 = 0
 }
 
-pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
+pub fn Hub.new_with_limits(max_rooms: u64, max_viewers_per_room: u32) -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
     Hub {
         index: std.SecureMap.new<str, u64>()?
+        host_tokens: std.SecureMap.new<u64, u64>()?
+        viewer_tokens: std.SecureMap.new<u64, u64>()?
         slots: Vec.new_linear<Option<Room>>()
         free_slots: []
+        max_rooms: if max_rooms == 0 { DEFAULT_MAX_ROOMS } else { max_rooms }
+        max_viewers_per_room: if max_viewers_per_room == 0 { DEFAULT_MAX_VIEWERS } else { max_viewers_per_room }
         total_rooms_created: 0
     }
+}
+
+pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
+    Hub.new_with_limits(DEFAULT_MAX_ROOMS, DEFAULT_MAX_VIEWERS)?
 }
 
 pub fn Hub.close(move hub: Hub) {
@@ -103,8 +169,12 @@ pub fn Hub.close(move hub: Hub) {
     }
 }
 
-/// Allocates a new unique share code and inserts the room into `hub`.
-pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std.os.Errno } {
+/// Allocates a new unique share code and UDP host token, respecting `max_rooms`.
+pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { std.sys.Random } fails { std.os.Errno } {
+    if hub.index.len() >= hub.max_rooms {
+        return .None
+    }
+    let host_token = random_u64()?
     loop (attempt: u64 = 0) {
         let rand_bytes = std.sys.Random.bytes(6)?
         let code = protocol.generate_code(rand_bytes)
@@ -114,6 +184,11 @@ pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std
                 active: true
                 viewer_count: 0
                 frame_seq: 0
+                host_udp_token: host_token
+                host_udp_addr: .None
+                keyframe_req_seq: 0
+                udp_viewers: []
+                udp_reasm: protocol.UdpReassembler.new()
                 single_packet: .None
                 gop: Vec.new_linear<GopPacket>()
                 notify: Shared.new(std.sync.WaitFlag.new())
@@ -134,14 +209,57 @@ pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std
                 }
             }
             hub.index.insert(code.clone(), slot)
+            hub.host_tokens.insert(host_token, slot)
             hub.total_rooms_created += 1
-            return code
+            return .Some((code, host_token))
         }
         continue(attempt + 1)
     }
 }
 
-/// Registers a viewer in an active room and returns the updated viewer count.
+/// Allocates a new unique share code and inserts the room into `hub`.
+pub fn Hub.create_room(mut hub: Hub) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    match hub.create_room_with_token()? {
+        .Some((code, _)) => code
+        .None => ""
+    }
+}
+
+/// Registers a viewer in an active room, returning its viewer count + unique UDP session token.
+pub fn Hub.join_room_with_token(mut hub: Hub, code: str) -> JoinResult needs { std.sys.Random } fails { std.os.Errno } {
+    let slot_opt = hub.index.get_view(code)
+    let .Some(slot_v) = slot_opt else {
+        return .NotFound
+    }
+    let slot = slot_v.to_owned()
+    let vtok = random_u64()?
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else {
+        return .NotFound
+    }
+    if !room.active {
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return .NotFound
+    }
+    if room.viewer_count >= hub.max_viewers_per_room {
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return .Full
+    }
+
+    room.viewer_count += 1
+    room.keyframe_req_seq += 1
+    room.udp_viewers.push(UdpPeer { token: vtok, addr: .None })
+    let next_count = room.viewer_count
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+    hub.viewer_tokens.insert(vtok, slot)
+    .Joined { viewers: next_count, viewer_token: vtok }
+}
+
+/// Registers a viewer in an active room (legacy helper without UDP token).
 pub fn Hub.join_room(mut hub: Hub, code: str) -> Option<u32> {
     let slot_opt = hub.index.get_view(code)
     let .Some(slot_v) = slot_opt else {
@@ -152,27 +270,25 @@ pub fn Hub.join_room(mut hub: Hub, code: str) -> Option<u32> {
     let .Some(room) = move prev else {
         return .None
     }
-    if !room.active {
+    if !room.active || room.viewer_count >= hub.max_viewers_per_room {
         let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-        match move old_none {
-            .Some(r) => release_room(move r)
-            .None => ()
-        }
+        match move old_none { .Some(r) => release_room(move r), .None => () }
         return .None
     }
     room.viewer_count += 1
+    room.keyframe_req_seq += 1
     let next_count = room.viewer_count
     pulse_room_notify(mut room)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-    match move old_none {
-        .Some(r) => release_room(move r)
-        .None => ()
-    }
+    match move old_none { .Some(r) => release_room(move r), .None => () }
     .Some(next_count)
 }
 
-/// Removes a viewer from a room, deleting closed rooms once the last viewer leaves.
-pub fn Hub.leave_room(mut hub: Hub, code: str) {
+/// Removes a viewer and its UDP token from a room, deleting closed rooms once the last viewer leaves.
+pub fn Hub.leave_room_with_token(mut hub: Hub, code: str, viewer_token: u64) {
+    if viewer_token != 0 {
+        let _ = hub.viewer_tokens.remove(viewer_token)
+    }
     let slot_opt = hub.index.get_view(code)
     let .Some(slot_v) = slot_opt else {
         return
@@ -185,18 +301,171 @@ pub fn Hub.leave_room(mut hub: Hub, code: str) {
     if room.viewer_count > 0 {
         room.viewer_count -= 1
     }
+    if viewer_token != 0 {
+        let next_peers = Vec.with_capacity<UdpPeer>(room.udp_viewers.len())
+        for p in room.udp_viewers {
+            if p.token != viewer_token {
+                next_peers.push(p)
+            }
+        }
+        room.udp_viewers = move next_peers
+    }
     if !room.active && room.viewer_count == 0 {
         let _ = hub.index.remove(code)
+        let _ = hub.host_tokens.remove(room.host_udp_token)
         hub.free_slots.push(slot)
         release_room(move room)
         return
     }
     pulse_room_notify(mut room)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-    match move old_none {
-        .Some(r) => release_room(move r)
-        .None => ()
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+}
+
+pub fn Hub.leave_room(mut hub: Hub, code: str) {
+    hub.leave_room_with_token(code, 0)
+}
+
+/// Binds a NAT-mapped UDP `SocketAddr` to a host or viewer session token. Returns `true` if recognized.
+pub fn Hub.register_udp_peer(mut hub: Hub, token: u64, addr: std.sys.SocketAddr) -> bool {
+    if token == 0 {
+        return false
     }
+    if hub.host_tokens.get_view(token) is .Some(slot_v) {
+        let slot = slot_v.to_owned()
+        let prev = std.mem.replace(mut hub.slots[slot], .None)
+        let .Some(room) = move prev else { return false }
+        let ok = room.active && room.host_udp_token == token
+        if ok {
+            room.host_udp_addr = .Some(addr)
+        }
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return ok
+    }
+    if hub.viewer_tokens.get_view(token) is .Some(slot_v) {
+        let slot = slot_v.to_owned()
+        let prev = std.mem.replace(mut hub.slots[slot], .None)
+        let .Some(room) = move prev else { return false }
+        let found = false
+        if room.active {
+            for i in 0..room.udp_viewers.len() {
+                if room.udp_viewers[i].token == token {
+                    room.udp_viewers[i].addr = .Some(addr)
+                    found = true
+                    break
+                }
+            }
+        }
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return found
+    }
+    false
+}
+
+/// Returns `true` if the viewer identified by `viewer_token` has completed UDP registration.
+pub fn Hub.viewer_has_udp(hub: Hub, code: str, viewer_token: u64) -> bool {
+    if viewer_token == 0 {
+        return false
+    }
+    let .Some(slot_v) = hub.index.get_view(code) else { return false }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return false }
+    let .Some(r) = hub.slots[slot] else { return false }
+    for p in r.udp_viewers {
+        if p.token == viewer_token && p.addr.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Records a viewer keyframe request (PLI) for `code` so the host emits an immediate keyframe.
+pub fn Hub.request_keyframe(mut hub: Hub, code: str) {
+    let .Some(slot_v) = hub.index.get_view(code) else { return }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return }
+    if room.active {
+        room.keyframe_req_seq += 1
+        pulse_room_notify(mut room)
+    }
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+}
+
+/// Polls room state for a host (viewer count + pending keyframe request sequence).
+pub fn Hub.host_status(hub: Hub, code: str) -> Option<(u32, u64)> {
+    let .Some(slot_v) = hub.index.get_view(code) else { return .None }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return .None }
+    if hub.slots[slot] is .Some(r) && r.active {
+        .Some((r.viewer_count, r.keyframe_req_seq))
+    } else {
+        .None
+    }
+}
+
+/// Returns all registered UDP viewer addresses for a room (for bridging TCP host -> UDP viewers).
+pub fn Hub.udp_viewer_addrs(hub: Hub, code: str) -> Vec<std.sys.SocketAddr> {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let .Some(slot_v) = hub.index.get_view(code) else { return out }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return out }
+    let .Some(r) = hub.slots[slot] else { return out }
+    if !r.active { return out }
+    for p in r.udp_viewers {
+        if p.addr is .Some(a) {
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// Fast-path UDP media ingestion:
+/// 1) Returns all registered UDP viewer addresses immediately for zero-delay raw datagram forwarding.
+/// 2) Reassembles keyframes (for late-joining viewers) and frames when TCP-only viewers exist.
+pub fn Hub.ingest_udp_fragment(
+    mut hub: Hub,
+    host_token: u64,
+    meta: protocol.UdpMediaMeta,
+    payload: [u8]
+) -> Vec<std.sys.SocketAddr> {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let .Some(slot_v) = hub.host_tokens.get_view(host_token) else { return out }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return out }
+    if !room.active || room.host_udp_token != host_token {
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return out
+    }
+
+    let udp_active: u64 = 0
+    for p in room.udp_viewers {
+        if p.addr is .Some(a) {
+            out.push(a)
+            udp_active += 1
+        }
+    }
+
+    let has_tcp_only_viewers = room.viewer_count.to_u64() > udp_active
+    let is_key = meta.codec == protocol.CODEC_H264_KEY || meta.codec == protocol.CODEC_TILE_KEY
+    if has_tcp_only_viewers || is_key {
+        let ev = room.udp_reasm.push(meta, payload)
+        if ev is .Complete { seq, width, height, codec, data, .. } {
+            let wire = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
+            protocol.encode_frame_raw(seq, width, height, codec, data, mut wire)
+            let pkt = std.bytes.Bytes.into_vec(move wire)
+            store_packet_in_room(mut room, codec, move pkt)
+        }
+    }
+
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+    out
 }
 
 /// Publishes a pre-encoded frame packet to a room (zero-copy Shared<Vec<u8>> fan-out),
@@ -213,41 +482,14 @@ pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8
     }
     if !room.active {
         let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-        match move old_none {
-            .Some(r) => release_room(move r)
-            .None => ()
-        }
+        match move old_none { .Some(r) => release_room(move r), .None => () }
         return .None
     }
 
     let viewers = room.viewer_count
-    room.frame_seq += 1
-    let next_seq = room.frame_seq
-    let shared_pkt = Shared.new(move packet)
-
-    if codec == protocol.CODEC_H264_KEY || codec == protocol.CODEC_TILE_KEY {
-        drain_gop(mut room.gop)
-        let old_single = std.mem.replace(mut room.single_packet, .None)
-        release_opt_packet(move old_single)
-        room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
-    } else if codec == protocol.CODEC_H264_DELTA || codec == protocol.CODEC_TILE_DELTA {
-        if !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
-            room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
-        } else {
-            Shared.release(move shared_pkt)
-        }
-    } else {
-        drain_gop(mut room.gop)
-        let old_single = std.mem.replace(mut room.single_packet, .Some(move shared_pkt))
-        release_opt_packet(move old_single)
-    }
-
-    pulse_room_notify(mut room)
+    store_packet_in_room(mut room, codec, move packet)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-    match move old_none {
-        .Some(r) => release_room(move r)
-        .None => ()
-    }
+    match move old_none { .Some(r) => release_room(move r), .None => () }
     .Some(viewers)
 }
 
@@ -276,6 +518,7 @@ pub fn Hub.close_room(mut hub: Hub, code: str) {
     let .Some(room) = move prev else {
         return
     }
+    let _ = hub.host_tokens.remove(room.host_udp_token)
     if room.viewer_count == 0 {
         let _ = hub.index.remove(code)
         hub.free_slots.push(slot)
@@ -288,10 +531,7 @@ pub fn Hub.close_room(mut hub: Hub, code: str) {
     drain_gop(mut room.gop)
     pulse_room_notify(mut room)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
-    match move old_none {
-        .Some(r) => release_room(move r)
-        .None => ()
-    }
+    match move old_none { .Some(r) => release_room(move r), .None => () }
 }
 
 /// Polls the room state for a viewer that has already received up to `last_seq`.
@@ -314,7 +554,6 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
 
     let wf = r.notify.share()
 
-    // H.264 GOP mode: deliver keyframe first for new/behind viewers, then consecutive deltas.
     if !r.gop.is_empty() {
         let gop_len = r.gop.len()
         let first_seq = r.gop[0].seq
@@ -353,7 +592,6 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
         }
     }
 
-    // Single-frame mode (JPEG / RGBA): jump directly to the latest frame.
     let pkt: Option<Shared<Vec<u8>>> = if r.frame_seq > last_seq {
         if r.single_packet is .Some(sp) {
             .Some(sp.share())

@@ -177,3 +177,74 @@ test "color conversion rgba/nv12/yuv420 to BGRA and resolution fitting" {
     let (nw, nh) = fit_target_resolution(2560, 1440, 0)
     assert nw == 2560 && nh == 1440
 }
+
+test "round-trip auth, UDP ready, and RequestKeyframe protocol messages" {
+    let out = std.bytes.Bytes.new()
+    encode(.HelloHostAuth { password: "secret-pass" }, mut out)
+    encode(.UdpReady { udp_port: 7878, token: 0x0123456789abcdef }, mut out)
+    encode(.RequestKeyframe, mut out)
+
+    let pos: u64 = 0
+    let s1 = try_decode(out.view_range(pos, out.len()))?
+    let .Ready { msg: m1, consumed: c1 } = move s1 else { assert false; return }
+    assert m1 == .HelloHostAuth { password: "secret-pass" }
+    pos += c1
+
+    let s2 = try_decode(out.view_range(pos, out.len()))?
+    let .Ready { msg: m2, consumed: c2 } = move s2 else { assert false; return }
+    assert m2 == .UdpReady { udp_port: 7878, token: 0x0123456789abcdef }
+    pos += c2
+
+    let s3 = try_decode(out.view_range(pos, out.len()))?
+    let .Ready { msg: m3, .. } = move s3 else { assert false; return }
+    assert m3 == .RequestKeyframe
+
+    assert constant_time_eq("abc123", "abc123")
+    assert !constant_time_eq("abc123", "abc124")
+    assert !constant_time_eq("abc", "abcd")
+}
+
+test "UdpReassembler handles out-of-order fragments and detects packet loss without stalling" {
+    let payload = Vec.with_capacity<u8>(3000)
+    for i in 0u64..3000 {
+        payload.push((i % 251).to_u8())
+    }
+    assert udp_frag_count(3000) == 3
+
+    let r = UdpReassembler.new()
+    let dgram = std.bytes.Bytes.new()
+
+    // Deliver frame 1 out-of-order: frag 2, then frag 0, then frag 1!
+    encode_udp_fragment(99, 1, 1920, 1080, CODEC_H264_KEY, 2, 3, payload[2400..3000], mut dgram)
+    let .Media { meta: m2, payload_offset: o2 } = parse_udp_datagram(dgram) else { assert false; return }
+    assert r.push(m2, dgram.view_range(o2, dgram.len())) is .Incomplete
+
+    encode_udp_fragment(99, 1, 1920, 1080, CODEC_H264_KEY, 0, 3, payload[0..1200], mut dgram)
+    let .Media { meta: m0, payload_offset: o0 } = parse_udp_datagram(dgram) else { assert false; return }
+    assert r.push(m0, dgram.view_range(o0, dgram.len())) is .Incomplete
+
+    encode_udp_fragment(99, 1, 1920, 1080, CODEC_H264_KEY, 1, 3, payload[1200..2400], mut dgram)
+    let .Media { meta: m1, payload_offset: o1 } = parse_udp_datagram(dgram) else { assert false; return }
+    let ev1 = r.push(m1, dgram.view_range(o1, dgram.len()))
+    let .Complete { seq: s1, width: w1, height: h1, codec: c1, data: d1, dropped_prev: dp1 } = move ev1 else {
+        assert false
+        return
+    }
+    assert s1 == 1 && w1 == 1920 && h1 == 1080 && c1 == CODEC_H264_KEY && !dp1
+    assert std.bytes.eq(d1, payload)
+
+    // Simulate packet loss on frame 2 (only frag 0 arrives, frag 1 lost), then frame 3 arrives complete!
+    encode_udp_fragment(99, 2, 1920, 1080, CODEC_H264_DELTA, 0, 2, payload[0..1200], mut dgram)
+    let .Media { meta: m20, payload_offset: o20 } = parse_udp_datagram(dgram) else { assert false; return }
+    assert r.push(m20, dgram.view_range(o20, dgram.len())) is .Incomplete
+
+    encode_udp_fragment(99, 3, 1920, 1080, CODEC_H264_DELTA, 0, 1, payload[0..400], mut dgram)
+    let .Media { meta: m30, payload_offset: o30 } = parse_udp_datagram(dgram) else { assert false; return }
+    let ev3 = r.push(m30, dgram.view_range(o30, dgram.len()))
+    let .Complete { seq: s3, data: d3, dropped_prev: dp3, .. } = move ev3 else {
+        assert false
+        return
+    }
+    assert s3 == 3 && dp3 && r.dropped_frames == 1
+    assert std.bytes.eq(d3, payload[0..400])
+}

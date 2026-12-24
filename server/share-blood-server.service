@@ -1,0 +1,33 @@
+# /etc/systemd/system/share-blood-server.service
+# Deploy em VPS Linux (Oracle Cloud, Magalu Cloud, Hetzner, Vultr SP, etc.)
+#
+# Instalacao:
+#   sudo mkdir -p /opt/share-blood
+#   sudo cp share-blood-server /opt/share-blood/share-blood-server
+#   sudo chmod +x /opt/share-blood/share-blood-server
+#   sudo cp server/share-blood-server.service /etc/systemd/system/
+#   sudo nano /etc/systemd/system/share-blood-server.service   # defina SB_PASSWORD!
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now share-blood-server
+#   journalctl -u share-blood-server -f
+
+[Unit]
+Description=ShareBlood Relay Server (TCP Control + UDP Media)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Defina uma senha forte para restringir quem pode abrir salas na sua VPS:
+Environment=SB_PASSWORD=troque-esta-senha
+ExecStart=/opt/share-blood/share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 32 --max-viewers 20 --workers 64
+Restart=always
+RestartSec=2
+DynamicUser=yes
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

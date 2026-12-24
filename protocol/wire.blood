@@ -16,6 +16,9 @@ pub const TAG_STOP_SHARE: u8 = 7
 pub const TAG_ERROR: u8 = 8
 pub const TAG_PING: u8 = 9
 pub const TAG_PONG: u8 = 10
+pub const TAG_HELLO_HOST_AUTH: u8 = 11
+pub const TAG_UDP_READY: u8 = 12
+pub const TAG_REQUEST_KEYFRAME: u8 = 13
 
 pub const CODEC_JPEG: u8 = 1
 pub const CODEC_PNG: u8 = 2
@@ -30,6 +33,8 @@ pub const ERR_INVALID_CODE: u8 = 2
 pub const ERR_PROTOCOL: u8 = 3
 pub const ERR_HOST_DISCONNECTED: u8 = 4
 pub const ERR_SERVER_BUSY: u8 = 5
+pub const ERR_UNAUTHORIZED: u8 = 6
+pub const ERR_ROOM_FULL: u8 = 7
 
 @derive(Copy, Eq, Show)
 pub enum WireError {
@@ -44,6 +49,7 @@ pub enum WireError {
 @derive(Eq)
 pub enum Message {
     HelloHost
+    HelloHostAuth { password: str }
     RoomCreated { code: str }
     JoinRoom { code: str }
     Joined { code: str, viewers: u32 }
@@ -53,6 +59,8 @@ pub enum Message {
     Error { code: u8, message: str }
     Ping { nonce: u64 }
     Pong { nonce: u64 }
+    UdpReady { udp_port: u16, token: u64 }
+    RequestKeyframe
 }
 
 pub enum DecodeStep {
@@ -86,6 +94,10 @@ priv fn read_u64_be(b: [u8], at: u64) -> u64 {
 pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
     match msg {
         .HelloHost => push_header(mut out, TAG_HELLO_HOST, 0)
+        .HelloHostAuth { password } => {
+            push_header(mut out, TAG_HELLO_HOST_AUTH, password.len())
+            out.push_str(password)
+        }
         .RoomCreated { code } => {
             push_header(mut out, TAG_ROOM_CREATED, code.len())
             out.push_str(code)
@@ -125,6 +137,12 @@ pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
             push_header(mut out, TAG_PONG, 8)
             out.push_u64_be(nonce)
         }
+        .UdpReady { udp_port, token } => {
+            push_header(mut out, TAG_UDP_READY, 10)
+            out.push_u16_be(udp_port)
+            out.push_u64_be(token)
+        }
+        .RequestKeyframe => push_header(mut out, TAG_REQUEST_KEYFRAME, 0)
     }
 }
 
@@ -165,6 +183,10 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
     let payload = buf[HEADER_LEN..total]
     let msg: Message = match tag {
         TAG_HELLO_HOST => .HelloHost
+        TAG_HELLO_HOST_AUTH => {
+            let password = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .HelloHostAuth { password }
+        }
         TAG_ROOM_CREATED => {
             let code = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
             .RoomCreated { code }
@@ -222,6 +244,15 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
             }
             .Pong { nonce: read_u64_be(payload, 0) }
         }
+        TAG_UDP_READY => {
+            if payload.len() < 10 {
+                fail .TruncatedPayload
+            }
+            let udp_port = (payload[0].to_u16() << 8) | payload[1].to_u16()
+            let token = read_u64_be(payload, 2)
+            .UdpReady { udp_port, token }
+        }
+        TAG_REQUEST_KEYFRAME => .RequestKeyframe
         _ => fail .UnknownTag { tag }
     }
     .Ready { msg, consumed: total }

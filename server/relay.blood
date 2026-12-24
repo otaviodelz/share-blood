@@ -1,6 +1,15 @@
 namespace server
 
-pub const DEFAULT_WORKERS: u64 = 32
+pub const DEFAULT_WORKERS: u64 = 64
+
+pub struct ServerConfig {
+    pub workers: u64 = DEFAULT_WORKERS
+    pub udp_port: u16 = 0
+    pub host_password: str = ""
+    pub max_rooms: u64 = DEFAULT_MAX_ROOMS
+    pub max_viewers: u32 = DEFAULT_MAX_VIEWERS
+    pub verbose: bool = true
+}
 
 priv fn log_line(msg: str) needs { std.sys.Stdio } {
     let line = "$msg\n"
@@ -11,18 +20,155 @@ priv fn send_error(fd: std.os.Fd, code: u8, message: str, mut scratch: std.bytes
     let _ = try protocol.send_message(fd, .Error { code, message: message.clone() }, mut scratch)
 }
 
-priv fn handle_host_session(fd: std.os.Fd, mut reader: protocol.ConnReader, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
-    let scratch = std.bytes.Bytes.with_capacity(65536)
-    let code_opt: Option<str> = try {
-        let c = Shared.with_mutex(hub) { mut h =>
-            h.create_room()?
+/// Writes a full Bytes buffer to a non-blocking TCP socket with bounded retry so a stalled peer
+/// cannot hang a worker forever.
+priv fn write_all_nb(fd: std.os.Fd, data: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let total = data.len()
+    let waits: u64 = 0
+    loop (sent: u64 = 0) {
+        if sent >= total {
+            return true
         }
-        .Some(c)
+        let res = try std.sys.Net.send_from(fd, data, sent)
+        match move res {
+            .Ok(0) => return false
+            .Ok(n) => {
+                waits = 0
+                continue(sent + n)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    waits += 1
+                    if waits > 500 {
+                        return false
+                    }
+                    let slept = try std.tasks.sleep(std.time.millis(1))
+                    if slept.is_err() {
+                        return false
+                    }
+                    continue(sent)
+                }
+                return false
+            }
+        }
+    }
+}
+
+priv fn send_msg_nb(fd: std.os.Fd, msg: protocol.Message, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    scratch.clear()
+    protocol.encode(msg, mut scratch)
+    write_all_nb(fd, scratch)
+}
+
+/// Dedicated high-throughput UDP media relay loop:
+/// - Handles `UDP_TYPE_HELLO` (binds NAT address to room host/viewer token and replies `UDP_TYPE_HELLO_ACK`).
+/// - Forwards `UDP_TYPE_MEDIA` fragments directly to all UDP viewers in the room with sub-ms latency!
+priv fn udp_relay_loop(
+    udp_fd: std.os.Fd,
+    move hub: Shared<Mutex<Hub>>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    defer Shared.release_mutex_with(move hub) { move h => h.close() }
+    let _ = try std.sys.Net.set_nonblocking(udp_fd, true)
+
+    let poller_res = try std.sys.Poll.open()
+    let has_poller = false
+    let poller_box: Vec<std.sys.Poller> = []
+    if poller_res is .Ok(p) {
+        if (try std.sys.Poll.register_fd(mut p, udp_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+            has_poller = true
+        }
+        poller_box.push(move p)
+    }
+    defer {
+        if (try poller_box.pop()).ok() is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+    let poll_events = Vec.with_capacity<std.sys.PollEvent>(4)
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let ack_buf = std.bytes.Bytes.with_capacity(32)
+
+    loop {
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let handled = false
+        loop {
+            rx.clear()
+            let got_res = try std.sys.Net.recv_from(udp_fd, mut rx, 2048)
+            match move got_res {
+                .Ok(info) => {
+                    handled = true
+                    let kind = protocol.parse_udp_datagram(rx.view_of())
+                    match kind {
+                        .Hello { token } => {
+                            let valid = Shared.with_mutex(hub) { mut h =>
+                                h.register_udp_peer(token, info.addr)
+                            }
+                            if valid {
+                                protocol.encode_udp_hello(protocol.UDP_TYPE_HELLO_ACK, token, mut ack_buf)
+                                let _ = try std.sys.Net.send_to(udp_fd, info.addr, ack_buf.view_of())
+                            }
+                        }
+                        .Media { meta, payload_offset } => {
+                            let payload_view = rx.view_range(payload_offset, rx.len())
+                            let targets = Shared.with_mutex(hub) { mut h =>
+                                h.ingest_udp_fragment(meta.token, meta, payload_view)
+                            }
+                            if !targets.is_empty() {
+                                // Clear host secret token in bytes [4..12] before fanning out to viewers.
+                                rx.put_u64_be(4, 0)
+                                let fwd_view = rx.view_of()
+                                for target_addr in targets {
+                                    let _ = try std.sys.Net.send_to(udp_fd, target_addr, fwd_view)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        break
+                    }
+                    break
+                }
+            }
+        }
+        if !handled {
+            if has_poller && !poller_box.is_empty() {
+                poll_events.clear()
+                let _ = try std.sys.Poll.wait(mut poller_box[0], mut poll_events, .Some(25_000_000))
+            } else {
+                let slept = try std.tasks.sleep(std.time.millis(2))
+                if slept.is_err() {
+                    break
+                }
+            }
+        }
+    }
+    let _ = verbose
+}
+
+priv fn handle_host_session(
+    fd: std.os.Fd,
+    mut reader: protocol.ConnReader,
+    hub: view Shared<Mutex<Hub>>,
+    udp_port: u16,
+    udp_tx_fd: Option<std.os.BorrowedFd>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let scratch = std.bytes.Bytes.with_capacity(65536)
+    let created_opt: Option<(str, u64)> = try {
+        Shared.with_mutex(hub) { mut h =>
+            h.create_room_with_token()?
+        }
     } catch {
         std.os.Errno { .. } => .None
     }
-    let .Some(code) = code_opt else {
-        send_error(fd, protocol.ERR_SERVER_BUSY, "Falha ao gerar codigo", mut scratch)
+    let .Some((code, host_token)) = move created_opt else {
+        send_error(fd, protocol.ERR_SERVER_BUSY, "Limite de salas atingido no servidor", mut scratch)
         return
     }
     defer {
@@ -41,63 +187,152 @@ priv fn handle_host_session(fd: std.os.Fd, mut reader: protocol.ConnReader, hub:
         log_line("[server] nova sala criada: $pretty (ativas: $active_n)")
     }
 
-    let created = try protocol.send_message(fd, .RoomCreated { code: code.clone() }, mut scratch)
-    if created.is_err() {
+    if (try protocol.send_message(fd, .RoomCreated { code: code.clone() }, mut scratch)).is_err() {
         return
     }
+    if udp_port > 0 {
+        if (try protocol.send_message(fd, .UdpReady { udp_port, token: host_token }, mut scratch)).is_err() {
+            return
+        }
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let poller_res = try std.sys.Poll.open()
+    let has_poller = false
+    let poller_box: Vec<std.sys.Poller> = []
+    if poller_res is .Ok(p) {
+        if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+            has_poller = true
+        }
+        poller_box.push(move p)
+    }
+    defer {
+        if (try poller_box.pop()).ok() is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+    let poll_events = Vec.with_capacity<std.sys.PollEvent>(4)
+    let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
+    let _ = udp_tx_fd
+    let _ = udp_dgram
 
     let last_viewers: u32 = 0
+    let last_kf_req: u64 = 0
+    let idle_ticks: u64 = 0
 
     loop {
-        let next_opt: Option<protocol.Message> = try reader.read_message(fd)
-        let .Some(msg) = next_opt else {
+        if std.tasks.scope_cancelled() {
             break
         }
-        match move msg {
-            .Frame { seq, width, height, codec, data } => {
-                let frame_buf = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
-                protocol.encode_frame_raw(seq, width, height, codec, data, mut frame_buf)
-                let pkt = std.bytes.Bytes.into_vec(move frame_buf)
-                let v_opt = Shared.with_mutex(hub) { mut h =>
-                    h.publish_frame(code, codec, move pkt)
-                }
-                let .Some(viewers) = v_opt else {
-                    break
-                }
-                if viewers != last_viewers {
-                    last_viewers = viewers
-                    let sent = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
-                    if sent.is_err() {
-                        break
-                    }
-                }
-            }
-            .Ping { nonce } => {
-                let sent = try protocol.send_message(fd, .Pong { nonce }, mut scratch)
-                if sent.is_err() {
-                    break
-                }
-                let v_opt = Shared.with_mutex(hub) { mut h =>
-                    h.viewer_count(code)
-                }
-                if v_opt is .Some(viewers) && viewers != last_viewers {
-                    last_viewers = viewers
-                    let sent2 = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
-                    if sent2.is_err() {
-                        break
-                    }
-                }
-            }
-            .StopShare => break
-            _ => {
-                send_error(fd, protocol.ERR_PROTOCOL, "Mensagem inesperada do host", mut scratch)
+
+        // Check viewer count and viewer keyframe requests (PLI) even while media flows over UDP!
+        let status_opt = Shared.with_mutex(hub) { mut h =>
+            h.host_status(code)
+        }
+        let .Some((viewers, kf_seq)) = status_opt else {
+            break
+        }
+        if viewers != last_viewers {
+            last_viewers = viewers
+            if !send_msg_nb(fd, .ViewerCount { count: viewers }, mut scratch) {
                 break
+            }
+        }
+        if kf_seq != last_kf_req {
+            last_kf_req = kf_seq
+            if !send_msg_nb(fd, .RequestKeyframe, mut scratch) {
+                break
+            }
+        }
+
+        let got_any = false
+        let closed = false
+        loop {
+            let msg_opt: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
+            match move msg_opt {
+                .Some(.Some(msg)) => {
+                    got_any = true
+                    idle_ticks = 0
+                    match move msg {
+                        .Frame { seq, width, height, codec, data } => {
+                            let frame_buf = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
+                            protocol.encode_frame_raw(seq, width, height, codec, data, mut frame_buf)
+                            let pkt = std.bytes.Bytes.into_vec(move frame_buf)
+                            let v_opt = Shared.with_mutex(hub) { mut h =>
+                                h.publish_frame(code, codec, move pkt)
+                            }
+                            let .Some(cur_v) = v_opt else {
+                                closed = true
+                                break
+                            }
+                            if cur_v != last_viewers {
+                                last_viewers = cur_v
+                                if !send_msg_nb(fd, .ViewerCount { count: cur_v }, mut scratch) {
+                                    closed = true
+                                    break
+                                }
+                            }
+                        }
+                        .Ping { nonce } => {
+                            if !send_msg_nb(fd, .Pong { nonce }, mut scratch) {
+                                closed = true
+                                break
+                            }
+                        }
+                        .Pong { .. } => ()
+                        .StopShare => {
+                            closed = true
+                            break
+                        }
+                        _ => {
+                            let _ = send_msg_nb(fd, .Error { code: protocol.ERR_PROTOCOL, message: "Mensagem inesperada do host" }, mut scratch)
+                            closed = true
+                            break
+                        }
+                    }
+                }
+                .Some(.None) => break
+                .None => {
+                    closed = true
+                    break
+                }
+            }
+        }
+
+        if closed {
+            break
+        }
+
+        if !got_any {
+            idle_ticks += 1
+            if idle_ticks >= 200 {
+                idle_ticks = 0
+                if !send_msg_nb(fd, .Ping { nonce: last_kf_req }, mut scratch) {
+                    break
+                }
+            }
+            if has_poller && !poller_box.is_empty() {
+                poll_events.clear()
+                let _ = try std.sys.Poll.wait(mut poller_box[0], mut poll_events, .Some(25_000_000))
+            } else {
+                let slept = try std.tasks.sleep(std.time.millis(10))
+                if slept.is_err() {
+                    break
+                }
             }
         }
     }
 }
 
-priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+priv fn handle_viewer_session(
+    fd: std.os.Fd,
+    mut reader: protocol.ConnReader,
+    raw_code: str,
+    hub: view Shared<Mutex<Hub>>,
+    udp_port: u16,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let scratch = std.bytes.Bytes.with_capacity(256)
     let norm_res = try protocol.normalize_code(raw_code)
     let code = match move norm_res {
@@ -108,17 +343,28 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
         }
     }
 
-    let joined_opt = Shared.with_mutex(hub) { mut h =>
-        h.join_room(code)
+    let join_res: JoinResult = try {
+        Shared.with_mutex(hub) { mut h =>
+            h.join_room_with_token(code)?
+        }
+    } catch {
+        std.os.Errno { .. } => .NotFound
     }
-    let .Some(initial_viewers) = joined_opt else {
-        send_error(fd, protocol.ERR_ROOM_NOT_FOUND, "Sala nao encontrada ou encerrada", mut scratch)
-        return
+    let (initial_viewers, viewer_token) = match join_res {
+        .Joined { viewers, viewer_token } => (viewers, viewer_token)
+        .Full => {
+            send_error(fd, protocol.ERR_ROOM_FULL, "Sala atingiu o limite de espectadores", mut scratch)
+            return
+        }
+        .NotFound => {
+            send_error(fd, protocol.ERR_ROOM_NOT_FOUND, "Sala nao encontrada ou encerrada", mut scratch)
+            return
+        }
     }
 
     defer {
         Shared.with_mutex(hub) { mut h =>
-            h.leave_room(code)
+            h.leave_room_with_token(code, viewer_token)
         }
         if verbose {
             let pretty = protocol.format_code(code)
@@ -131,37 +377,72 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
         log_line("[server] espectador entrou na sala $pretty ($initial_viewers assistindo)")
     }
 
-    let ok = try protocol.send_message(fd, .Joined { code: code.clone(), viewers: initial_viewers }, mut scratch)
-    if ok.is_err() {
+    if (try protocol.send_message(fd, .Joined { code: code.clone(), viewers: initial_viewers }, mut scratch)).is_err() {
         return
     }
+    if udp_port > 0 {
+        if (try protocol.send_message(fd, .UdpReady { udp_port, token: viewer_token }, mut scratch)).is_err() {
+            return
+        }
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
 
     let last_seq: u64 = 0
     let last_viewers: u32 = initial_viewers
+    let keepalive_ticks: u64 = 0
 
     loop {
         if std.tasks.scope_cancelled() {
-            let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+            let _ = send_msg_nb(fd, .StopShare, mut scratch)
             break
+        }
+
+        // Non-blocking drain of viewer control messages (RequestKeyframe PLI / Ping / Pong).
+        let peer_dead = false
+        loop {
+            let rd: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
+            match move rd {
+                .Some(.Some(.RequestKeyframe)) => {
+                    Shared.with_mutex(hub) { mut h =>
+                        h.request_keyframe(code)
+                    }
+                }
+                .Some(.Some(.Ping { nonce })) => {
+                    if !send_msg_nb(fd, .Pong { nonce }, mut scratch) {
+                        peer_dead = true
+                        break
+                    }
+                }
+                .Some(.Some(_)) => ()
+                .Some(.None) => break
+                .None => {
+                    peer_dead = true
+                    break
+                }
+            }
+        }
+        if peer_dead {
+            break
+        }
+
+        let using_udp = Shared.with_mutex(hub) { mut h =>
+            h.viewer_has_udp(code, viewer_token)
         }
         let poll = Shared.with_mutex(hub) { mut h =>
             h.poll_viewer(code, last_seq)
         }
         match move poll {
             .Closed => {
-                let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+                let _ = send_msg_nb(fd, .StopShare, mut scratch)
                 break
             }
             .Active { viewers, frame_seq, frame_packet, wait_flag } => {
                 let did_send = false
                 if viewers != last_viewers {
                     last_viewers = viewers
-                    let res = try protocol.send_message(fd, .ViewerCount { count: viewers }, mut scratch)
-                    if res.is_err() {
-                        match move frame_packet {
-                            .Some(p) => Shared.release(move p)
-                            .None => ()
-                        }
+                    if !send_msg_nb(fd, .ViewerCount { count: viewers }, mut scratch) {
+                        match move frame_packet { .Some(p) => Shared.release(move p), .None => () }
                         Shared.release(move wait_flag)
                         break
                     }
@@ -169,35 +450,49 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
                 }
                 match move frame_packet {
                     .Some(shared_pkt) => {
+                        let send_over_tcp = !using_udp || last_seq == 0
                         last_seq = frame_seq
-                        let sent_ok = shared_pkt.with({ bytes =>
-                            (try protocol.write_slice(fd, bytes)).is_ok()
-                        })
+                        let sent_ok = if send_over_tcp {
+                            shared_pkt.with({ bytes =>
+                                let tmp = std.bytes.Bytes.with_capacity(bytes.len())
+                                tmp.push_bytes(bytes)
+                                write_all_nb(fd, tmp)
+                            })
+                        } else {
+                            true
+                        }
                         Shared.release(move shared_pkt)
                         if !sent_ok {
                             Shared.release(move wait_flag)
                             break
                         }
-                        did_send = true
+                        if send_over_tcp {
+                            did_send = true
+                        }
                     }
                     .None => ()
                 }
                 if did_send {
+                    keepalive_ticks = 0
                     Shared.release(move wait_flag)
                     continue
                 }
-                // Zero-polling event-driven wait: wakes immediately (<50us) on next frame/event
-                // or after 2s timeout to send a lightweight keepalive Ping.
-                let woke = wait_flag.with({ f => f.wait_cancel(.Some(2_000_000_000)) })
+                // Wait up to 40ms (or instant WaitFlag wakeup on frame/event) so PLI reads stay snappy.
+                let wait_ns: u64 = if using_udp { 40_000_000 } else { 200_000_000 }
+                let woke = wait_flag.with({ f => f.wait_cancel(.Some(wait_ns)) })
                 Shared.release(move wait_flag)
                 if std.tasks.scope_cancelled() {
-                    let _ = try protocol.send_message(fd, .StopShare, mut scratch)
+                    let _ = send_msg_nb(fd, .StopShare, mut scratch)
                     break
                 }
                 if !woke {
-                    let ping_res = try protocol.send_message(fd, .Ping { nonce: last_seq }, mut scratch)
-                    if ping_res.is_err() {
-                        break
+                    keepalive_ticks += 1
+                    let limit: u64 = if using_udp { 100 } else { 20 }
+                    if keepalive_ticks >= limit {
+                        keepalive_ticks = 0
+                        if !send_msg_nb(fd, .Ping { nonce: last_seq }, mut scratch) {
+                            break
+                        }
                     }
                 }
             }
@@ -205,7 +500,11 @@ priv fn handle_viewer_session(fd: std.os.Fd, raw_code: str, hub: view Shared<Mut
     }
 }
 
-priv fn handle_client(move fd: std.os.Fd, hub: view Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn handle_client(
+    move fd: std.os.Fd,
+    hub: view Shared<Mutex<Hub>>,
+    cfg: ServerConfig
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
     let reader = protocol.ConnReader.new()
     let scratch = std.bytes.Bytes.with_capacity(256)
@@ -215,8 +514,21 @@ priv fn handle_client(move fd: std.os.Fd, hub: view Shared<Mutex<Hub>>, verbose:
         return
     }
     match move first {
-        .HelloHost => handle_host_session(fd, mut reader, hub, verbose)
-        .JoinRoom { code } => handle_viewer_session(fd, code, hub, verbose)
+        .HelloHost => {
+            if !cfg.host_password.is_empty() {
+                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha obrigatoria para compartilhar neste servidor", mut scratch)
+                return
+            }
+            handle_host_session(fd, mut reader, hub, cfg.udp_port, .None, cfg.verbose)
+        }
+        .HelloHostAuth { password } => {
+            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
+                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+                return
+            }
+            handle_host_session(fd, mut reader, hub, cfg.udp_port, .None, cfg.verbose)
+        }
+        .JoinRoom { code } => handle_viewer_session(fd, mut reader, code, hub, cfg.udp_port, cfg.verbose)
         .Ping { nonce } => {
             let _ = try protocol.send_message(fd, .Pong { nonce }, mut scratch)
         }
@@ -226,24 +538,32 @@ priv fn handle_client(move fd: std.os.Fd, hub: view Shared<Mutex<Hub>>, verbose:
     }
 }
 
-priv fn worker_loop(ch: std.sync.Channel<std.os.Fd>, move hub: Shared<Mutex<Hub>>, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn worker_loop(
+    ch: std.sync.Channel<std.os.Fd>,
+    move hub: Shared<Mutex<Hub>>,
+    cfg: ServerConfig
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
     loop {
         let fd_res = try ch.recv()
         match move fd_res {
-            .Ok(fd) => handle_client(move fd, hub, verbose)
+            .Ok(fd) => handle_client(move fd, hub, cfg.clone())
             .Err(_) => break
         }
     }
 }
 
-/// Runs the relay server accept loop on `listener` until cancelled or `stop` is triggered.
-pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let hub_inner = Hub.new()?
+/// Runs the relay server accept loop + optional UDP media relay until cancelled.
+pub fn serve_listener_with_config(
+    listener: std.os.Fd,
+    udp_socket: Option<std.os.Fd>,
+    cfg: ServerConfig
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hub_inner = Hub.new_with_limits(cfg.max_rooms, cfg.max_viewers)?
     let hub = Shared.new_mutex(move hub_inner)
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
 
-    let worker_count: u64 = if workers == 0 { 1 } else { workers }
+    let worker_count: u64 = if cfg.workers == 0 { 1 } else { cfg.workers }
     let ch = std.sync.Channel.new<std.os.Fd>(worker_count * 2)
 
     scope {
@@ -251,12 +571,23 @@ pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { 
         for _ in 0..worker_count {
             let t = fork {
                 let hub_ref = hub.share()
-                worker_loop(ch, move hub_ref, verbose)
+                worker_loop(ch, move hub_ref, cfg)
             }
             tasks.push_linear(move t)
         }
 
-        // Accept loop on the main task; checks cancellation periodically using nonblocking accept.
+        if udp_socket.is_some() {
+            let ut = fork {
+                let hub_ref = hub.share()
+                if udp_socket is .Some(ufd) {
+                    udp_relay_loop(ufd, move hub_ref, cfg.verbose)
+                } else {
+                    Shared.release_mutex_with(move hub_ref) { move h => h.close() }
+                }
+            }
+            tasks.push_linear(move ut)
+        }
+
         let _ = try std.sys.Net.set_nonblocking(listener, true)
         loop {
             if std.tasks.scope_cancelled() {
@@ -302,4 +633,27 @@ pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { 
     std.sync.Channel.close_drain(move ch) { move fd =>
         std.sys.Net.close_quiet(move fd)
     }
+}
+
+/// Convenience wrapper running TCP-only relay on `listener` (keeps existing callers/tests intact).
+pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let no_udp: Option<std.os.Fd> = .None
+    defer {
+        match move no_udp {
+            .Some(ufd) => std.sys.Net.close_quiet(move ufd)
+            .None => ()
+        }
+    }
+    serve_listener_with_config(
+        listener,
+        no_udp,
+        ServerConfig {
+            workers
+            udp_port: 0
+            host_password: ""
+            max_rooms: DEFAULT_MAX_ROOMS
+            max_viewers: DEFAULT_MAX_VIEWERS
+            verbose
+        }
+    )?
 }

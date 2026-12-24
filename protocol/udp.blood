@@ -1,0 +1,350 @@
+namespace protocol
+
+// Pure-Blood UDP low-latency media framing, fragmentation, and sliding-window reassembly.
+// Zero IP fragmentation: payloads are split into <= 1200-byte chunks (safe under Ethernet/WireGuard/IPv6 MTU).
+
+pub const UDP_MAGIC_0: u8 = 'S'
+pub const UDP_MAGIC_1: u8 = 'U'
+
+pub const UDP_TYPE_HELLO: u8 = 1
+pub const UDP_TYPE_HELLO_ACK: u8 = 2
+pub const UDP_TYPE_MEDIA: u8 = 3
+
+pub const UDP_HELLO_LEN: u64 = 12
+pub const UDP_MEDIA_HDR_LEN: u64 = 28
+pub const UDP_MAX_CHUNK: u64 = 1200
+pub const UDP_MAX_DATAGRAM: u64 = UDP_MEDIA_HDR_LEN + UDP_MAX_CHUNK
+pub const UDP_MAX_FRAGS: u16 = 4096
+
+priv fn udp_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+priv fn udp_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24)
+        | (b[at + 1].to_u32() << 16)
+        | (b[at + 2].to_u32() << 8)
+        | b[at + 3].to_u32()
+}
+
+priv fn udp_u64_be(b: [u8], at: u64) -> u64 {
+    (udp_u32_be(b, at).to_u64() << 32) | udp_u32_be(b, at + 4).to_u64()
+}
+
+@derive(Copy, Eq)
+pub struct UdpMediaMeta {
+    pub codec: u8
+    pub token: u64
+    pub seq: u64
+    pub width: u32
+    pub height: u32
+    pub frag_idx: u16
+    pub frag_count: u16
+}
+
+@derive(Copy, Eq)
+pub enum UdpPacketKind {
+    Hello { token: u64 }
+    HelloAck { token: u64 }
+    Media { meta: UdpMediaMeta, payload_offset: u64 }
+    Invalid
+}
+
+/// Encodes a 12-byte UDP HELLO or HELLO_ACK control datagram into `out`.
+pub fn encode_udp_hello(pkt_type: u8, token: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(UDP_MAGIC_0)
+    out.push_byte(UDP_MAGIC_1)
+    out.push_byte(pkt_type)
+    out.push_byte(0)
+    out.push_u64_be(token)
+}
+
+/// Encodes one UDP media fragment into `out` (28-byte header + chunk bytes).
+pub fn encode_udp_fragment(
+    token: u64,
+    seq: u64,
+    width: u32,
+    height: u32,
+    codec: u8,
+    frag_idx: u16,
+    frag_count: u16,
+    chunk: [u8],
+    mut out: std.bytes.Bytes
+) {
+    out.clear()
+    out.push_byte(UDP_MAGIC_0)
+    out.push_byte(UDP_MAGIC_1)
+    out.push_byte(UDP_TYPE_MEDIA)
+    out.push_byte(codec)
+    out.push_u64_be(token)
+    out.push_u64_be(seq)
+    out.push_u16_be(width.to_u16())
+    out.push_u16_be(height.to_u16())
+    out.push_u16_be(frag_idx)
+    out.push_u16_be(frag_count)
+    out.push_bytes(chunk)
+}
+
+/// Parses a UDP datagram header without copying payload bytes.
+pub fn parse_udp_datagram(dgram: [u8]) -> UdpPacketKind {
+    let n = dgram.len()
+    if n < UDP_HELLO_LEN || dgram[0] != UDP_MAGIC_0 || dgram[1] != UDP_MAGIC_1 {
+        return .Invalid
+    }
+    let kind = dgram[2]
+    if kind == UDP_TYPE_HELLO {
+        return .Hello { token: udp_u64_be(dgram, 4) }
+    }
+    if kind == UDP_TYPE_HELLO_ACK {
+        return .HelloAck { token: udp_u64_be(dgram, 4) }
+    }
+    if kind == UDP_TYPE_MEDIA {
+        if n < UDP_MEDIA_HDR_LEN {
+            return .Invalid
+        }
+        let codec = dgram[3]
+        let token = udp_u64_be(dgram, 4)
+        let seq = udp_u64_be(dgram, 12)
+        let width = udp_u16_be(dgram, 20).to_u32()
+        let height = udp_u16_be(dgram, 22).to_u32()
+        let frag_idx = udp_u16_be(dgram, 24)
+        let frag_count = udp_u16_be(dgram, 26)
+        if frag_count == 0 || frag_count > UDP_MAX_FRAGS || frag_idx >= frag_count {
+            return .Invalid
+        }
+        return .Media {
+            meta: UdpMediaMeta { codec, token, seq, width, height, frag_idx, frag_count }
+            payload_offset: UDP_MEDIA_HDR_LEN
+        }
+    }
+    .Invalid
+}
+
+/// Computes how many UDP fragments a frame of `payload_len` bytes requires (at least 1).
+pub fn udp_frag_count(payload_len: u64) -> u16 {
+    if payload_len == 0 {
+        return 1
+    }
+    let count = (payload_len + UDP_MAX_CHUNK - 1) / UDP_MAX_CHUNK
+    if count > UDP_MAX_FRAGS.to_u64() { 0 } else { count.to_u16() }
+}
+
+/// Sends a full frame over UDP by splitting it into MTU-safe <= 1200B fragments.
+/// Returns `true` if all fragments were handed to the OS socket.
+pub fn udp_send_frame(
+    fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    token: u64,
+    seq: u64,
+    width: u32,
+    height: u32,
+    codec: u8,
+    payload: [u8],
+    mut dgram_buf: std.bytes.Bytes
+) -> bool needs { std.sys.Net } {
+    let total_len = payload.len()
+    let fcount = udp_frag_count(total_len)
+    if fcount == 0 {
+        return false
+    }
+    for i in 0u64..fcount.to_u64() {
+        let start = i * UDP_MAX_CHUNK
+        let end_raw = start + UDP_MAX_CHUNK
+        let end: u64 = if end_raw < total_len { end_raw } else { total_len }
+        let chunk = if start < total_len { payload[start..end] } else { payload[0..0] }
+        encode_udp_fragment(token, seq, width, height, codec, i.to_u16(), fcount, chunk, mut dgram_buf)
+        let res = try std.sys.Net.send_to(fd, addr, dgram_buf.view_of())
+        if res.is_err() {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-window UDP frame reassembler (tolerates out-of-order packets & reports gaps!)
+// ---------------------------------------------------------------------------
+
+priv const REASM_SLOTS: u64 = 4
+
+priv struct ReasmSlot {
+    active: bool = false
+    seq: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    codec: u8 = 0
+    frag_count: u16 = 0
+    received_count: u16 = 0
+    last_frag_len: u64 = 0
+    seen: Vec<u8>
+    data: Vec<u8>
+}
+
+priv fn ReasmSlot.empty() -> ReasmSlot {
+    ReasmSlot { seen: [], data: [] }
+}
+
+priv fn ReasmSlot.reset(mut s: ReasmSlot, meta: UdpMediaMeta) {
+    s.active = true
+    s.seq = meta.seq
+    s.width = meta.width
+    s.height = meta.height
+    s.codec = meta.codec
+    s.frag_count = meta.frag_count
+    s.received_count = 0
+    s.last_frag_len = 0
+    let fc = meta.frag_count.to_u64()
+    if s.seen.len() < fc {
+        s.seen.clear()
+        s.seen.resize_u8(fc, 0)
+    } else {
+        for i in 0..fc {
+            s.seen[i] = 0
+        }
+    }
+    let max_bytes = fc * UDP_MAX_CHUNK
+    if s.data.len() < max_bytes {
+        s.data.clear()
+        s.data.resize_u8(max_bytes, 0)
+    }
+}
+
+pub enum UdpReasmEvent {
+    Incomplete
+    Complete { seq: u64, width: u32, height: u32, codec: u8, data: Vec<u8>, dropped_prev: bool }
+}
+
+/// Reassembles fragmented UDP frames in a 4-slot sliding window, handling out-of-order
+/// delivery and signaling `dropped_prev: true` whenever an older frame had missing packets
+/// so the viewer can request an immediate keyframe (PLI) with zero stall!
+pub struct UdpReassembler {
+    slots: Vec<ReasmSlot>
+    pub last_completed_seq: u64 = 0
+    pub dropped_frames: u64 = 0
+}
+
+pub fn UdpReassembler.new() -> UdpReassembler {
+    let slots = Vec.with_capacity<ReasmSlot>(REASM_SLOTS)
+    for _ in 0..REASM_SLOTS {
+        slots.push(ReasmSlot.empty())
+    }
+    UdpReassembler { slots, last_completed_seq: 0, dropped_frames: 0 }
+}
+
+pub fn UdpReassembler.reset(mut r: UdpReassembler) {
+    for i in 0..r.slots.len() {
+        r.slots[i].active = false
+    }
+    r.last_completed_seq = 0
+}
+
+/// Pushes one parsed UDP media fragment into the reassembler.
+pub fn UdpReassembler.push(mut r: UdpReassembler, meta: UdpMediaMeta, payload: [u8]) -> UdpReasmEvent {
+    // Ignore stale fragments from frames already completed or too old.
+    if meta.seq <= r.last_completed_seq {
+        return .Incomplete
+    }
+    if payload.len() > UDP_MAX_CHUNK {
+        return .Incomplete
+    }
+
+    // Find existing slot for `meta.seq`, or an empty slot, or evict the oldest slot.
+    let slot_idx: u64 = REASM_SLOTS
+    let free_idx: u64 = REASM_SLOTS
+    let oldest_idx: u64 = 0
+    let oldest_seq: u64 = std.u64.MAX
+
+    for i in 0..REASM_SLOTS {
+        if r.slots[i].active {
+            if r.slots[i].seq == meta.seq {
+                slot_idx = i
+                break
+            }
+            if r.slots[i].seq < oldest_seq {
+                oldest_seq = r.slots[i].seq
+                oldest_idx = i
+            }
+        } else if free_idx == REASM_SLOTS {
+            free_idx = i
+        }
+    }
+
+    let dropped_prev = false
+    if slot_idx == REASM_SLOTS {
+        if free_idx < REASM_SLOTS {
+            slot_idx = free_idx
+        } else {
+            // Only evict if incoming frame is newer than the oldest incomplete slot.
+            if meta.seq < oldest_seq {
+                return .Incomplete
+            }
+            slot_idx = oldest_idx
+            r.dropped_frames += 1
+            dropped_prev = true
+        }
+        r.slots[slot_idx].reset(meta)
+    }
+
+    let fidx = meta.frag_idx.to_u64()
+    if r.slots[slot_idx].frag_count != meta.frag_count {
+        return .Incomplete
+    }
+    if r.slots[slot_idx].seen[fidx] == 0 {
+        r.slots[slot_idx].seen[fidx] = 1
+        r.slots[slot_idx].received_count += 1
+        let dst_off = fidx * UDP_MAX_CHUNK
+        if !payload.is_empty() {
+            r.slots[slot_idx].data.copy_from_slice(dst_off, payload, 0, payload.len())
+        }
+        if meta.frag_idx + 1 == meta.frag_count {
+            r.slots[slot_idx].last_frag_len = payload.len()
+        }
+    }
+
+    if r.slots[slot_idx].received_count < r.slots[slot_idx].frag_count {
+        return .Incomplete
+    }
+
+    // Frame complete! Check if any older incomplete slots must be discarded (= packet loss detected).
+    let completed_seq = r.slots[slot_idx].seq
+    if r.last_completed_seq > 0 && completed_seq > r.last_completed_seq + 1 {
+        dropped_prev = true
+    }
+    for i in 0..REASM_SLOTS {
+        if i != slot_idx && r.slots[i].active && r.slots[i].seq < completed_seq {
+            r.slots[i].active = false
+            r.dropped_frames += 1
+            dropped_prev = true
+        }
+    }
+
+    let fc = r.slots[slot_idx].frag_count.to_u64()
+    let exact_len = (fc - 1) * UDP_MAX_CHUNK + r.slots[slot_idx].last_frag_len
+    let out = Vec.with_capacity<u8>(exact_len)
+    out.resize_u8(exact_len, 0)
+    if exact_len > 0 {
+        out.copy_from_slice(0, r.slots[slot_idx].data, 0, exact_len)
+    }
+    let width = r.slots[slot_idx].width
+    let height = r.slots[slot_idx].height
+    let codec = r.slots[slot_idx].codec
+    r.slots[slot_idx].active = false
+    r.last_completed_seq = completed_seq
+
+    .Complete { seq: completed_seq, width, height, codec, data: move out, dropped_prev }
+}
+
+/// Constant-time string equality (for server host password verification).
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let max_l: u64 = if al > bl { al } else { bl }
+    let diff: u8 = if al == bl { 0 } else { 1 }
+    for i in 0..max_l {
+        let ba: u8 = if i < al { a.byte(i) } else { 0 }
+        let bb: u8 = if i < bl { b.byte(i) } else { 0 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0
+}

@@ -250,12 +250,15 @@ test "relay server streams frames from host to two viewers over TCP" {
                 mut host_tx
             )?
 
-            let host_vc = host_reader.read_message(host_fd)?
-            let .ViewerCount { count } = host_vc else {
-                assert false
-                return
+            let got_vc2 = false
+            for _ in 0..8 {
+                let hm = host_reader.read_message(host_fd)?
+                if hm is .ViewerCount { count: 2 } {
+                    got_vc2 = true
+                    break
+                }
             }
-            assert count == 2
+            assert got_vc2
 
             // Viewer 1 may get ViewerCount(2) then Frame.
             let got_v1_frame = false
@@ -321,6 +324,152 @@ test "hub maintains Tile-Delta LZ4 GOP from latest keyframe for cross-platform v
                 Shared.release(move wait_flag)
             }
             .Closed => assert false
+        }
+    }
+}
+
+test "relay enforces host password, max_viewers, UDP media forwarding, and PLI keyframe requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let tcp_port = std.sys.Net.local_port(listener)?
+
+        let udp_srv = std.sys.Net.socket(.V4, .Datagram)?
+        let udp_srv_opt: Option<std.os.Fd> = .Some(move udp_srv)
+        defer {
+            match move udp_srv_opt {
+                .Some(ufd) => std.sys.Net.close_quiet(move ufd)
+                .None => ()
+            }
+        }
+        let udp_port: u16 = 0
+        if udp_srv_opt is .Some(ufd) {
+            std.sys.Net.bind(ufd, std.sys.SocketAddr.localhost(0))?
+            udp_port = std.sys.Net.local_port(ufd)?
+        }
+
+        let tcp_addr = std.sys.SocketAddr.localhost(tcp_port)
+        let udp_addr = std.sys.SocketAddr.localhost(udp_port)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let srv = fork {
+                let _ = try serve_listener_with_config(
+                    listener,
+                    udp_srv_opt,
+                    ServerConfig {
+                        workers: 8
+                        udp_port
+                        host_password: "secret"
+                        max_rooms: 4
+                        max_viewers: 1
+                        verbose: false
+                    }
+                )
+            }
+            defer {
+                tok.cancel()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1) Host without password is rejected with ERR_UNAUTHORIZED.
+            let unauth_fd = std.sys.Net.connect(tcp_addr, .None)?
+            defer std.sys.Net.close_quiet(move unauth_fd)
+            let unauth_r = protocol.ConnReader.new()
+            let tmp_tx = std.bytes.Bytes.new()
+            protocol.send_message(unauth_fd, .HelloHost, mut tmp_tx)?
+            let rej = unauth_r.read_message(unauth_fd)?
+            assert rej is .Error { code: protocol.ERR_UNAUTHORIZED, .. }
+
+            // 2) Host with valid password gets RoomCreated + UdpReady(udp_port, host_token).
+            let host_fd = std.sys.Net.connect(tcp_addr, .None)?
+            defer std.sys.Net.close_quiet(move host_fd)
+            let host_r = protocol.ConnReader.new()
+            protocol.send_message(host_fd, .HelloHostAuth { password: "secret" }, mut tmp_tx)?
+            let created = host_r.read_message(host_fd)?
+            let .RoomCreated { code } = move created else { assert false; return }
+            let h_udp_ready = host_r.read_message(host_fd)?
+            let .UdpReady { udp_port: hp, token: host_tok } = h_udp_ready else { assert false; return }
+            assert hp == udp_port && host_tok != 0
+
+            // 3) Viewer 1 joins and gets Joined + UdpReady(udp_port, viewer_token).
+            let v1_fd = std.sys.Net.connect(tcp_addr, .None)?
+            defer std.sys.Net.close_quiet(move v1_fd)
+            let v1_r = protocol.ConnReader.new()
+            protocol.send_message(v1_fd, .JoinRoom { code: code.clone() }, mut tmp_tx)?
+            let j1 = v1_r.read_message(v1_fd)?
+            assert j1 is .Joined { viewers: 1, .. }
+            let v_udp_ready = v1_r.read_message(v1_fd)?
+            let .UdpReady { udp_port: vp, token: viewer_tok } = v_udp_ready else { assert false; return }
+            assert vp == udp_port && viewer_tok != 0
+
+            // 4) Viewer 2 is rejected because max_viewers = 1.
+            let v2_fd = std.sys.Net.connect(tcp_addr, .None)?
+            defer std.sys.Net.close_quiet(move v2_fd)
+            let v2_r = protocol.ConnReader.new()
+            protocol.send_message(v2_fd, .JoinRoom { code: code.clone() }, mut tmp_tx)?
+            let full_err = v2_r.read_message(v2_fd)?
+            assert full_err is .Error { code: protocol.ERR_ROOM_FULL, .. }
+
+            // 5) Host & Viewer 1 complete UDP handshake (HELLO -> HELLO_ACK).
+            let h_udp = std.sys.Net.socket(.V4, .Datagram)?
+            defer std.sys.Net.close_quiet(move h_udp)
+            std.sys.Net.bind(h_udp, std.sys.SocketAddr.localhost(0))?
+
+            let v_udp = std.sys.Net.socket(.V4, .Datagram)?
+            defer std.sys.Net.close_quiet(move v_udp)
+            std.sys.Net.bind(v_udp, std.sys.SocketAddr.localhost(0))?
+
+            let dgram = std.bytes.Bytes.new()
+            protocol.encode_udp_hello(protocol.UDP_TYPE_HELLO, host_tok, mut dgram)
+            let _ = std.sys.Net.send_to(h_udp, udp_addr, dgram.view_of())?
+            let rx = std.bytes.Bytes.with_capacity(2048)
+            let _ = std.sys.Net.recv_from(h_udp, mut rx, 2048)?
+            assert protocol.parse_udp_datagram(rx.view_of()) == .HelloAck { token: host_tok }
+
+            protocol.encode_udp_hello(protocol.UDP_TYPE_HELLO, viewer_tok, mut dgram)
+            let _ = std.sys.Net.send_to(v_udp, udp_addr, dgram.view_of())?
+            rx.clear()
+            let _ = std.sys.Net.recv_from(v_udp, mut rx, 2048)?
+            assert protocol.parse_udp_datagram(rx.view_of()) == .HelloAck { token: viewer_tok }
+
+            // 6) Host sends a multi-fragment 2800-byte frame over UDP -> Viewer 1 reassembles it via UDP!
+            let media_payload = Vec.filled<u8>(2800, 0x5a)
+            assert protocol.udp_send_frame(h_udp, udp_addr, host_tok, 1, 1920, 1080, protocol.CODEC_H264_KEY, media_payload, mut dgram)
+
+            let reasm = protocol.UdpReassembler.new()
+            let got_udp_frame = false
+            for _ in 0..8 {
+                rx.clear()
+                let _ = std.sys.Net.recv_from(v_udp, mut rx, 2048)?
+                let parsed = protocol.parse_udp_datagram(rx.view_of())
+                if parsed is .Media { meta, payload_offset } {
+                    // Server must scrub host token before forwarding to viewers!
+                    assert meta.token == 0
+                    let ev = reasm.push(meta, rx.view_range(payload_offset, rx.len()))
+                    if ev is .Complete { seq: 1, width: 1920, height: 1080, data, .. } {
+                        assert std.bytes.eq(data, media_payload)
+                        got_udp_frame = true
+                        break
+                    }
+                }
+            }
+            assert got_udp_frame
+
+            // 7) Viewer sends RequestKeyframe (PLI) over TCP -> Host receives RequestKeyframe over TCP!
+            protocol.send_message(v1_fd, .RequestKeyframe, mut tmp_tx)?
+            let got_pli = false
+            for _ in 0..6 {
+                let hm = host_r.read_message(host_fd)?
+                if hm is .RequestKeyframe {
+                    got_pli = true
+                    break
+                }
+            }
+            assert got_pli
         }
     }
 }

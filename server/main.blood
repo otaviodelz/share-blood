@@ -3,14 +3,24 @@ namespace server
 priv struct CliConfig {
     host: str
     port: u16
+    udp_port: u16
+    udp_explicit: bool
     workers: u64
+    password: str
+    max_rooms: u64
+    max_viewers: u32
     show_help: bool
 }
 
-priv fn parse_cli(args: Vec<str>) -> CliConfig fails { std.Malformed } {
+priv fn parse_cli(args: Vec<str>, env_password: str) -> CliConfig fails { std.Malformed } {
     let host = "0.0.0.0"
     let port: u16 = protocol.DEFAULT_PORT
+    let udp_port: u16 = protocol.DEFAULT_PORT
+    let udp_explicit = false
     let workers: u64 = DEFAULT_WORKERS
+    let password = env_password.clone()
+    let max_rooms: u64 = DEFAULT_MAX_ROOMS
+    let max_viewers: u32 = DEFAULT_MAX_VIEWERS
     let show_help = false
 
     let i: u64 = 0
@@ -31,13 +41,54 @@ priv fn parse_cli(args: Vec<str>) -> CliConfig fails { std.Malformed } {
                 fail std.Malformed { at: i }
             }
             port = p.to_u16()
+            if !udp_explicit {
+                udp_port = port
+            }
+            i += 2
+        } else if a == "--udp-port" && i + 1 < args.len() {
+            let p = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if p > 65535 {
+                fail std.Malformed { at: i }
+            }
+            udp_port = p.to_u16()
+            udp_explicit = true
+            i += 2
+        } else if a == "--no-udp" {
+            udp_port = 0
+            udp_explicit = true
+            i += 1
+        } else if a == "--password" && i + 1 < args.len() {
+            password = args[i + 1].clone()
+            i += 2
+        } else if a == "--max-rooms" && i + 1 < args.len() {
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if v == 0 || v > 4096 {
+                fail std.Malformed { at: i }
+            }
+            max_rooms = v
+            i += 2
+        } else if a == "--max-viewers" && i + 1 < args.len() {
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if v == 0 || v > 1000 {
+                fail std.Malformed { at: i }
+            }
+            max_viewers = v.to_u32()
             i += 2
         } else if a == "--workers" && i + 1 < args.len() {
             let w = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } => fail std.Malformed { at: i }
                 std.Overflow { .. } => fail std.Malformed { at: i }
             }
-            if w == 0 || w > 256 {
+            if w == 0 || w > 512 {
                 fail std.Malformed { at: i }
             }
             workers = w
@@ -46,27 +97,51 @@ priv fn parse_cli(args: Vec<str>) -> CliConfig fails { std.Malformed } {
             let (h, p) = protocol.split_host_port(a)?
             host = h
             port = p
+            if !udp_explicit {
+                udp_port = port
+            }
             i += 1
         }
     }
 
-    CliConfig { host, port, workers, show_help }
+    CliConfig { host, port, udp_port, udp_explicit, workers, password, max_rooms, max_viewers, show_help }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn open_udp_socket(host: str, port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    if port == 0 {
+        return .None
+    }
+    let addr_opt: Option<std.sys.SocketAddr> = try protocol.parse_server_addr("$host:$port")
+    let .Some(addr) = addr_opt else {
+        return .None
+    }
+    let fd_res = try std.sys.Net.socket(.V4, .Datagram)
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    if (try std.sys.Net.bind(fd, addr)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
+    let env_pass = std.sys.Env.var("SB_PASSWORD") ?? ""
     let args = std.os.args()
-    let cfg_res = try parse_cli(args)
+    let cfg_res = try parse_cli(args, env_pass)
     let cfg = match move cfg_res {
         .Ok(c) => c
         .Err(_) => {
-            std.sys.Stdio.eprintln("Uso: server [--host IP] [--port PORTA] [--workers N]")
+            std.sys.Stdio.eprintln("Uso: server [--host IP] [--port PORTA] [--udp-port PORTA|--no-udp] [--password SENHA] [--max-rooms N] [--max-viewers N] [--workers N]")
             return 2
         }
     }
     if cfg.show_help {
         let _ = try std.sys.Stdio.write_out(
-            "ShareBlood Relay Server\nUso: server [--host 0.0.0.0] [--port 7878] [--workers 32]\n"
+            "ShareBlood Relay Server (TCP Controle + UDP Midia)\nUso: server [--host 0.0.0.0] [--port 7878] [--udp-port 7878|--no-udp] [--password SENHA | env SB_PASSWORD] [--max-rooms 64] [--max-viewers 20] [--workers 64]\n"
         )
         return 0
     }
@@ -85,20 +160,43 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.R
     let listener = match move listener_res {
         .Ok(l) => l
         .Err(e) => {
-            std.sys.Stdio.eprintln("Falha ao escutar em $addr_str: ${e.path}")
+            std.sys.Stdio.eprintln("Falha ao escutar TCP em $addr_str: ${e.path}")
             return 1
         }
     }
     defer std.sys.Net.close_quiet(move listener)
 
-    let _ = try std.sys.Stdio.write_out("ShareBlood server escutando em $addr_str (workers=${cfg.workers})\n")
+    let udp_sock = open_udp_socket(cfg.host, cfg.udp_port)
+    let actual_udp_port: u16 = if udp_sock.is_some() { cfg.udp_port } else { 0 }
+    let auth_lbl = if cfg.password.is_empty() { "aberta" } else { "protegida por senha" }
+    let udp_lbl = if actual_udp_port > 0 { "UDP=$actual_udp_port" } else { "UDP=desativado" }
 
+    let _ = try std.sys.Stdio.write_out(
+        "ShareBlood server escutando em TCP $addr_str ($udp_lbl, auth=$auth_lbl, max_rooms=${cfg.max_rooms}, max_viewers=${cfg.max_viewers}, workers=${cfg.workers})\n"
+    )
+
+    let exit_code: u8 = 0
     provide { std.tasks.PoolTasks } {
-        let run_res = try serve_listener(listener, cfg.workers, true)
+        let run_res = try serve_listener_with_config(
+            listener,
+            udp_sock,
+            ServerConfig {
+                workers: cfg.workers
+                udp_port: actual_udp_port
+                host_password: cfg.password
+                max_rooms: cfg.max_rooms
+                max_viewers: cfg.max_viewers
+                verbose: true
+            }
+        )
         if run_res is .Err(_) {
             std.sys.Stdio.eprintln("Erro interno no servidor")
-            return 1
+            exit_code = 1
         }
     }
-    0
+    match move udp_sock {
+        .Some(ufd) => std.sys.Net.close_quiet(move ufd)
+        .None => ()
+    }
+    exit_code
 }

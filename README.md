@@ -1,37 +1,93 @@
 # ShareBlood
 
-Aplicação de compartilhamento de tela/janelas (apresentador + espectador) e servidor relay desenvolvidos **100% em Blood** para **Linux e Windows**.
+Aplicação de compartilhamento de tela/janelas para **jogos e vídeo em 30/60 FPS** (apresentador + espectador) e servidor relay desenvolvidos **100% em Blood** para **Linux e Windows**.
 
-## Arquitetura do Workspace (PAL — Platform Abstraction Layer)
+## Arquitetura do Workspace
 
 - [`protocol/`](protocol/) — Biblioteca pura em Blood (zero FFI):
-  - Códigos de sala (`XXX-XXX`), protocolo binário TCP emoldurado (`HelloHost`, `RoomCreated`, `JoinRoom`, `Joined`, `Frame`, `ViewerCount`, `StopShare`, `Error`, `Ping`/`Pong`)
-  - **Codec de vídeo 100% Blood (`protocol/tile.blood`)**: **Tile-Delta 64×64 + LZ4** (`pkg/lz4`) em formato BGRA32 (zero byte-swap tanto em Win32 DIB quanto em SDL3 GPU), com detecção SIMD de tiles sujos (`std.bytes.eq`), skip de tela estática (0 bytes na rede) e conversão/redimensionamento nativo em Blood.
-- [`server/`](server/) — Servidor relay TCP concorrente multiplataforma em Blood (`std.sys.Net`, `std.sys.Random`, `std.tasks.PoolTasks`, `Shared<Vec<u8>>` zero-copy GOP fan-out + `WaitFlag` sem polling).
-- [`app/`](app/) — Aplicação desktop multiplataforma com visual inspirado em `blood-lang.org`:
-  - `main.blood`, `ui.blood`, `worker.blood` — 100% independentes de sistema operacional.
-  - [`app/platform/platform.blood`](app/platform/platform.blood) — PAL unificada com despacho em tempo de compilação via `std.os.target()`.
-  - [`app/platform/linux.blood`](app/platform/linux.blood) — Backend Linux (`@target(os: "linux")`): SDL3 + FreeType (`Adwaita Mono`), Hyprland Unix IPC + Wayland Portal, captura GPU via `gpu-screen-recorder`, decodificação VAAPI H.264 e suporte a **BLOOD LZ4** (Linux ↔ Windows) e **H.264 GPU** (Linux ↔ Linux).
-  - [`app/platform/windows.blood`](app/platform/windows.blood) — Backend Windows nativo (`@target(os: "windows")`): **zero DLLs de terceiros e zero FFmpeg** — usa exclusivamente `user32.dll`, `gdi32.dll` e `kernel32.dll` para janela nativa, renderização GDI double-buffered com `Consolas` ClearType, listagem de janelas em Z-order, clipboard UTF-16 e captura de tela/janela (`BitBlt` + cursor / `PrintWindow(PW_RENDERFULLCONTENT)`) integrada ao codec **BLOOD LZ4**.
+  - Códigos de sala (`XXX-XXX`), controle TCP emoldurado (`HelloHost`, `HelloHostAuth`, `RoomCreated`, `JoinRoom`, `Joined`, `UdpReady`, `RequestKeyframe` PLI, `ViewerCount`, `StopShare`, `Error`, `Ping`/`Pong`)
+  - **Transporte UDP de baixa latência (`protocol/udp.blood`)**: fragmentação MTU-safe (≤ 1200 B), janela deslizante com remontagem fora de ordem, detecção instantânea de perda de pacotes + PLI (`RequestKeyframe`) sem Head-of-Line Blocking e **fallback automático para TCP** se o firewall bloquear UDP.
+  - **Codec 100% Blood (`protocol/tile.blood`)**: **Tile-Delta 64×64 + LZ4** em BGRA32 (zero byte-swap no Windows GDI e Linux SDL3) para interoperabilidade Linux ↔ Windows.
+- [`server/`](server/) — Servidor relay híbrido **TCP Controle + UDP Mídia** em Blood (`std.sys.Net`, `std.sys.Poll`, `std.sys.Random`, `std.tasks.PoolTasks`):
+  - Encaminhamento UDP de fragmentos em < 1 ms (zero re-encoding, zero remontagem no caminho quente), cache de keyframes para quem entra atrasado, ponte automática para clientes só-TCP, autenticação por senha (`--password` / `SB_PASSWORD`), limites `--max-rooms` e `--max-viewers`, e unit `systemd` pronta ([`server/share-blood-server.service`](server/share-blood-server.service)).
+- [`app/`](app/) — Aplicação desktop multiplataforma com arquitetura **PAL** (`app/platform/`) e visual inspirado em `blood-lang.org`:
+  - [`app/platform/linux.blood`](app/platform/linux.blood) — SDL3 + FreeType (`Adwaita Mono`), Hyprland Unix IPC + Wayland Portal, captura GPU (`gpu-screen-recorder`), decodificação VAAPI H.264 e suporte a **`H.264 GPU`** e **`BLOOD LZ4`**.
+  - [`app/platform/windows.blood`](app/platform/windows.blood) — Backend **Win32 nativo** (`user32.dll` + `gdi32.dll` + `kernel32.dll`, **zero DLLs de terceiros e zero FFmpeg**): GDI double-buffered com `Consolas` ClearType, captura de tela (`BitBlt` + cursor) e janela (`PrintWindow`), listagem de janelas e clipboard UTF-16.
 
-## Como executar
+## Como executar localmente
 
-### Linux
+### 1. Servidor relay (TCP + UDP na porta 7878)
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 1) Servidor relay
+# Modo aberto (teste local)
 ./share-blood-server --host 0.0.0.0 --port 7878
 
-# 2) App desktop (padrão: BLOOD LZ4 compatível com Windows e Linux)
+# Modo protegido por senha (recomendado na internet)
+SB_PASSWORD="minha-senha-secreta" ./share-blood-server --host 0.0.0.0 --port 7878 --max-rooms 32 --max-viewers 20
+```
+
+Opções do servidor:
+- `--host` (padrão `0.0.0.0`)
+- `--port` (padrão `7878` — abre **TCP e UDP** na mesma porta)
+- `--udp-port N` ou `--no-udp` (controla a porta UDP separadamente ou desativa UDP)
+- `--password SENHA` ou variável de ambiente `SB_PASSWORD` (exige senha para abrir salas)
+- `--max-rooms N` (padrão `64`), `--max-viewers N` (padrão `20`), `--workers N` (padrão `64`)
+
+### 2. Aplicação desktop
+
+```sh
+# Linux (abre a interface gráfica)
 ./share-blood-app
+
+# Exemplos via CLI:
+./share-blood-app --server 127.0.0.1:7878 --password minha-senha --codec h264 --quality nativa --fps 60 --share
 ./share-blood-app --server 127.0.0.1:7878 --codec lz4 --quality media --fps 60 --share
-./share-blood-app --server 127.0.0.1:7878 --codec h264 --quality nativa --fps 60 --share
 ./share-blood-app --server 127.0.0.1:7878 --watch K7M-4PX
 ```
 
-### Windows (executáveis standalone sem DLLs extras)
+Na barra superior durante a transmissão/visualização, o indicador **`UDP`** confirma que a mídia está trafegando por datagramas UDP de baixa latência (ou **`TCP`** caso a rede bloqueie UDP e ative o fallback automático).
+
+## Deploy em Produção numa VPS Linux (estilo binário único + `systemd`)
+
+Recomenda-se uma VPS em **São Paulo** (ex.: Oracle Cloud Free Tier, Magalu Cloud, Vultr SP) para ping de 5–25 ms no Brasil. Diferente de WebRTC, o ShareBlood **não precisa de `-public-ip` atrás de NAT** nem de domínio/certificado para funcionar em TCP+UDP.
+
+### 1. Compilar binário compatível com qualquer CPU x86_64/ARM64
+
+```sh
+# Use BLOOD_CPU=generic para rodar em qualquer VPS (mesmo VMs sem AVX2 / ARM sem dotprod):
+BLOOD_CPU=generic blood build server.main -o ./share-blood-server
+```
+
+### 2. Abrir porta `7878` (TCP e UDP) no firewall da VPS
+
+```sh
+sudo iptables -I INPUT -p tcp --dport 7878 -j ACCEPT
+sudo iptables -I INPUT -p udp --dport 7878 -j ACCEPT
+sudo netfilter-persistent save
+```
+
+*(Na Oracle Cloud / AWS / GCP, libere também `7878/TCP` e `7878/UDP` na Security List / Firewall da cloud.)*
+
+### 3. Instalar como serviço `systemd`
+
+```sh
+sudo mkdir -p /opt/share-blood
+sudo cp share-blood-server /opt/share-blood/share-blood-server
+sudo chmod +x /opt/share-blood/share-blood-server
+
+sudo cp server/share-blood-server.service /etc/systemd/system/
+sudo nano /etc/systemd/system/share-blood-server.service   # altere SB_PASSWORD!
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now share-blood-server
+journalctl -u share-blood-server -f
+```
+
+> **Segurança em redes públicas:** o protocolo atual ainda não usa TLS nativo (a cripto/TLS da std do Blood `0.0.21` é pré-alfa não auditada). Para tráfego 100% criptografado entre amigos hoje, recomenda-se rodar a VPS e os clientes na mesma rede **Tailscale / WireGuard**.
+
+## Build no Windows (executáveis standalone sem DLLs extras)
 
 Pré-requisitos no Windows 10/11 x64: PowerShell 7, Blood (`install.ps1`), Clang 16+, `lld-link`, MSVC Build Tools e Windows SDK.
 
@@ -41,13 +97,7 @@ blood check
 blood test
 blood build server.main -o share-blood-server.exe
 blood build app.main -o share-blood-app.exe
-
-# Iniciar servidor ou app
-.\share-blood-server.exe --host 0.0.0.0 --port 7878
-.\share-blood-app.exe --server 192.168.1.10:7878
 ```
-
-> **Interoperabilidade Linux ↔ Windows:** o servidor relay funciona em qualquer um dos dois sistemas. Para compartilhar entre Linux e Windows (em qualquer direção), use o codec **`BLOOD LZ4`** (padrão em ambos os sistemas). O espectador detecta o codec automaticamente.
 
 ## Compilação, testes e CI
 
@@ -61,4 +111,4 @@ blood build app.main -o ./share-blood-app
 blood build app.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-app-ir
 ```
 
-O workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) executa `blood check`, `blood test` e gera binários nativos em `ubuntu-latest` e `windows-latest`.
+O workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) executa `blood check`, `blood test` e compila binários nativos em `ubuntu-latest` e `windows-latest`.
