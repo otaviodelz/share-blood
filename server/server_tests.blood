@@ -278,3 +278,49 @@ test "relay server streams frames from host to two viewers over TCP" {
         }
     }
 }
+
+test "hub maintains Tile-Delta LZ4 GOP from latest keyframe for cross-platform viewers" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        defer hub.close()
+        let code = hub.create_room()?
+        assert hub.join_room(code) == .Some(1)
+
+        let tk: Vec<u8> = b"TILE_KEY"
+        let td: Vec<u8> = b"TILE_DELTA"
+        assert hub.publish_frame(code, protocol.CODEC_TILE_KEY, move tk) == .Some(1)
+        assert hub.publish_frame(code, protocol.CODEC_TILE_DELTA, move td) == .Some(1)
+
+        let s1: u64 = 0
+        let r1 = hub.poll_viewer(code, 0)
+        match move r1 {
+            .Active { frame_seq, frame_packet, wait_flag, .. } => {
+                s1 = frame_seq
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"TILE_KEY") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
+
+        let r2 = hub.poll_viewer(code, s1)
+        match move r2 {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet {
+                    .Some(pk) => {
+                        assert pk.with({ v => v.view_of().eq(b"TILE_DELTA") })
+                        Shared.release(move pk)
+                    }
+                    .None => assert false
+                }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
+    }
+}

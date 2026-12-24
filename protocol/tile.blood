@@ -1,0 +1,489 @@
+namespace protocol
+
+// 100% pure-Blood real-time screen codec: 64x64 Tile-Delta + LZ4 block compression.
+//
+// Pixel layout is BGRA32 (`[B, G, R, A]` 4 bytes/pixel), which matches both:
+// - Windows Win32 `CreateDIBSection` (32-bit top-down DIB) with zero byte swapping
+// - Linux SDL3 `SDL_PIXELFORMAT_BGRA32` (`ARGB8888` on little-endian) with zero byte swapping
+
+pub const TILE_SIZE: u32 = 64
+pub const MAX_TILE_DIM: u32 = 8192
+pub const MAX_TILE_UNCOMPRESSED: u64 = 64_000_000
+pub const TILE_HEADER_LEN: u64 = 8
+pub const TILE_ENTRY_HDR_LEN: u64 = 8
+
+@derive(Copy, Eq)
+pub enum TileEncodeResult {
+    Unchanged
+    Encoded { is_key: bool, dirty_tiles: u32, total_tiles: u32 }
+}
+
+/// Stateful pure-Blood Tile-Delta + LZ4 encoder with zero steady-state allocations.
+pub struct TileEncoder {
+    prev_bgra: Vec<u8>
+    prev_w: u32 = 0
+    prev_h: u32 = 0
+    frames_since_key: u64 = 0
+    pub key_interval: u64 = 60
+    pub accel: u32 = 2
+    raw_scratch: std.bytes.Bytes
+    lz4_scratch: lz4.CompressScratch
+}
+
+pub fn TileEncoder.new() -> TileEncoder {
+    TileEncoder {
+        prev_bgra: []
+        prev_w: 0
+        prev_h: 0
+        frames_since_key: 0
+        key_interval: 60
+        accel: 2
+        raw_scratch: std.bytes.Bytes.with_capacity(262144)
+        lz4_scratch: lz4.CompressScratch.new()
+    }
+}
+
+pub fn TileEncoder.reset(mut enc: TileEncoder) {
+    enc.prev_w = 0
+    enc.prev_h = 0
+    enc.frames_since_key = 0
+}
+
+priv fn tile_is_dirty(
+    cur: [u8],
+    prev: [u8],
+    stride: u64,
+    tx: u64,
+    ty: u64,
+    tw: u64,
+    th: u64
+) -> bool {
+    let row_bytes = tw * 4
+    let x_off = tx * 4
+    for r in 0..th {
+        let off = (ty + r) * stride + x_off
+        let end = off + row_bytes
+        if !std.bytes.eq(cur[off..end], prev[off..end]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_tile_and_update_prev(
+    cur: [u8],
+    mut prev: Vec<u8>,
+    stride: u64,
+    tx: u64,
+    ty: u64,
+    tw: u64,
+    th: u64,
+    mut raw_out: std.bytes.Bytes
+) {
+    raw_out.push_u16_be(tx.to_u16())
+    raw_out.push_u16_be(ty.to_u16())
+    raw_out.push_u16_be(tw.to_u16())
+    raw_out.push_u16_be(th.to_u16())
+    let row_bytes = tw * 4
+    let x_off = tx * 4
+    for r in 0..th {
+        let off = (ty + r) * stride + x_off
+        let end = off + row_bytes
+        let row = cur[off..end]
+        raw_out.push_bytes(row)
+        prev.copy_from_slice(off, row, 0, row_bytes)
+    }
+}
+
+/// Encodes one BGRA32 frame (`width * height * 4` bytes) as a Tile-Delta + LZ4 packet,
+/// appending `[uncompressed_len: u32 BE][lz4_block]` directly onto `out` (zero-copy friendly).
+pub fn TileEncoder.encode_bgra_into(
+    mut enc: TileEncoder,
+    width: u32,
+    height: u32,
+    bgra: [u8],
+    force_key: bool,
+    mut out: std.bytes.Bytes
+) -> TileEncodeResult {
+    if width == 0 || height == 0 || width > MAX_TILE_DIM || height > MAX_TILE_DIM {
+        return .Unchanged
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let stride = wu * 4
+    let expected = stride * hu
+    if bgra.len() < expected {
+        return .Unchanged
+    }
+
+    let dim_changed = enc.prev_w != width || enc.prev_h != height || enc.prev_bgra.len() != expected
+    let must_key = force_key || dim_changed || (enc.key_interval > 0 && enc.frames_since_key >= enc.key_interval)
+
+    if dim_changed {
+        enc.prev_bgra.clear()
+        enc.prev_bgra.resize_u8(expected, 0)
+        enc.prev_w = width
+        enc.prev_h = height
+    }
+
+    let ts = TILE_SIZE.to_u64()
+    let tiles_x = (wu + ts - 1) / ts
+    let tiles_y = (hu + ts - 1) / ts
+    let total_tiles = (tiles_x * tiles_y).to_u32()
+
+    enc.raw_scratch.clear()
+    // Reserve 8-byte uncompressed header: tile_size(2), is_key(1), flags(1), tile_count(4)
+    enc.raw_scratch.push_u16_be(TILE_SIZE.to_u16())
+    enc.raw_scratch.push_byte(if must_key { 1 } else { 0 })
+    enc.raw_scratch.push_byte(0)
+    enc.raw_scratch.push_u32_be(0)
+
+    let dirty_tiles: u32 = 0
+    for gy in 0..tiles_y {
+        let ty = gy * ts
+        let th: u64 = if ty + ts <= hu { ts } else { hu - ty }
+        for gx in 0..tiles_x {
+            let tx = gx * ts
+            let tw: u64 = if tx + ts <= wu { ts } else { wu - tx }
+            let changed = if must_key {
+                true
+            } else {
+                tile_is_dirty(bgra, enc.prev_bgra, stride, tx, ty, tw, th)
+            }
+            if changed {
+                append_tile_and_update_prev(bgra, mut enc.prev_bgra, stride, tx, ty, tw, th, mut enc.raw_scratch)
+                dirty_tiles += 1
+            }
+        }
+    }
+
+    if !must_key && dirty_tiles == 0 {
+        return .Unchanged
+    }
+
+    let is_key = must_key || dirty_tiles == total_tiles
+    enc.raw_scratch.set(2, if is_key { 1 } else { 0 })
+    enc.raw_scratch.put_u32_be(4, dirty_tiles)
+
+    let raw_len = enc.raw_scratch.len()
+    let bound = lz4.compress_bound(raw_len)
+    if bound == 0 {
+        return .Unchanged
+    }
+
+    let start_pos = out.len()
+    out.push_u32_be(raw_len.to_u32())
+    out.resize(start_pos + 4 + bound, 0)
+
+    let dst_slice = out.slice_mut(start_pos + 4, start_pos + 4 + bound)
+    let comp_res = try lz4.compress_block_slice_accel(
+        enc.raw_scratch.view_of(),
+        mut dst_slice,
+        enc.accel,
+        mut enc.lz4_scratch
+    )
+    let comp_len = match move comp_res {
+        .Ok(n) => n
+        .Err(_) => {
+            out.truncate(start_pos)
+            return .Unchanged
+        }
+    }
+    out.truncate(start_pos + 4 + comp_len)
+
+    if is_key {
+        enc.frames_since_key = 1
+    } else {
+        enc.frames_since_key += 1
+    }
+
+    .Encoded { is_key, dirty_tiles, total_tiles }
+}
+
+/// Stateful pure-Blood Tile-Delta + LZ4 decoder keeping a persistent BGRA32 canvas.
+pub struct TileDecoder {
+    pub canvas: Vec<u8>
+    pub width: u32 = 0
+    pub height: u32 = 0
+    raw_scratch: Vec<u8>
+}
+
+pub fn TileDecoder.new() -> TileDecoder {
+    TileDecoder {
+        canvas: []
+        width: 0
+        height: 0
+        raw_scratch: []
+    }
+}
+
+priv fn u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24)
+        | (b[at + 1].to_u32() << 16)
+        | (b[at + 2].to_u32() << 8)
+        | b[at + 3].to_u32()
+}
+
+/// Decodes a Tile-Delta + LZ4 packet into `dec.canvas` (BGRA32).
+/// Returns `true` if a valid frame is now ready in `dec.canvas`.
+pub fn TileDecoder.decode_packet(mut dec: TileDecoder, width: u32, height: u32, packet: [u8]) -> bool {
+    if width == 0 || height == 0 || width > MAX_TILE_DIM || height > MAX_TILE_DIM {
+        return false
+    }
+    if packet.len() < 5 {
+        return false
+    }
+    let raw_len = u32_be(packet, 0).to_u64()
+    if raw_len < TILE_HEADER_LEN || raw_len > MAX_TILE_UNCOMPRESSED {
+        return false
+    }
+
+    if dec.raw_scratch.len() < raw_len {
+        dec.raw_scratch.clear()
+        dec.raw_scratch.resize_u8(raw_len, 0)
+    }
+    let dst_raw = dec.raw_scratch.slice_mut(0, raw_len)
+    let decomp_res = try lz4.decompress_block_slice(packet[4..], mut dst_raw)
+    let got_len = match move decomp_res {
+        .Ok(n) => n
+        .Err(_) => return false
+    }
+    if got_len < TILE_HEADER_LEN {
+        return false
+    }
+
+    let raw = dec.raw_scratch.view_of()[0..got_len]
+    let is_key = raw[2] != 0
+    let tile_count = u32_be(raw, 4).to_u64()
+
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let stride = wu * 4
+    let canvas_len = stride * hu
+
+    if dec.width != width || dec.height != height || dec.canvas.len() != canvas_len {
+        if !is_key {
+            // Wait for a keyframe before painting deltas onto a brand-new canvas.
+            return false
+        }
+        dec.canvas.clear()
+        dec.canvas.resize_u8(canvas_len, 0)
+        dec.width = width
+        dec.height = height
+    }
+
+    let pos: u64 = TILE_HEADER_LEN
+    for _ in 0..tile_count {
+        if pos + TILE_ENTRY_HDR_LEN > got_len {
+            return false
+        }
+        let tx = u16_be(raw, pos).to_u64()
+        let ty = u16_be(raw, pos + 2).to_u64()
+        let tw = u16_be(raw, pos + 4).to_u64()
+        let th = u16_be(raw, pos + 6).to_u64()
+        pos += TILE_ENTRY_HDR_LEN
+
+        if tw == 0 || th == 0 || tx + tw > wu || ty + th > hu {
+            return false
+        }
+        let row_bytes = tw * 4
+        let tile_bytes = row_bytes * th
+        if pos + tile_bytes > got_len {
+            return false
+        }
+        let x_off = tx * 4
+        for r in 0..th {
+            let dst_off = (ty + r) * stride + x_off
+            dec.canvas.copy_from_slice(dst_off, raw, pos, row_bytes)
+            pos += row_bytes
+        }
+    }
+
+    true
+}
+
+/// Copies the current decoded BGRA32 canvas into `out` (reusing `out`'s allocation).
+pub fn TileDecoder.copy_canvas_to(dec: TileDecoder, mut out: Vec<u8>) {
+    let n = dec.canvas.len()
+    if out.len() != n {
+        out.clear()
+        out.resize_u8(n, 0)
+    }
+    if n > 0 {
+        out.copy_from_slice(0, dec.canvas, 0, n)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast pure-Blood pixel conversion & scaling helpers (zero FFI)
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    if v <= 0 { 0 } else if v >= 255 { 255 } else { v.to_u8() }
+}
+
+/// Converts RGBA8888 to BGRA32 in pure Blood.
+pub fn rgba_to_bgra(rgba: [u8], mut bgra_out: Vec<u8>) {
+    let n = rgba.len()
+    if bgra_out.len() != n {
+        bgra_out.clear()
+        bgra_out.resize_u8(n, 255)
+    }
+    let i: u64 = 0
+    while i + 3 < n {
+        bgra_out[i] = rgba[i + 2]
+        bgra_out[i + 1] = rgba[i + 1]
+        bgra_out[i + 2] = rgba[i]
+        bgra_out[i + 3] = rgba[i + 3]
+        i += 4
+    }
+}
+
+/// Converts NV12 (`Y` plane + interleaved `UV` plane) to BGRA32 (BT.601 integer math).
+pub fn nv12_to_bgra(width: u32, height: u32, nv12: [u8], mut bgra_out: Vec<u8>) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let y_len = wu * hu
+    let uv_len = wu * (hu / 2)
+    if nv12.len() < y_len + uv_len {
+        return
+    }
+    let out_len = y_len * 4
+    if bgra_out.len() != out_len {
+        bgra_out.clear()
+        bgra_out.resize_u8(out_len, 255)
+    }
+    for y in 0..hu {
+        let y_row = y * wu
+        let uv_row = y_len + (y >> 1) * wu
+        let dst_row = y_row * 4
+        let x: u64 = 0
+        while x + 1 < wu {
+            let u = nv12[uv_row + x].to_i32() - 128
+            let v = nv12[uv_row + x + 1].to_i32() - 128
+            let rv = 359 * v
+            let guv = -88 * u - 183 * v
+            let bu = 454 * u
+
+            let y0 = nv12[y_row + x].to_i32() << 8
+            let d0 = dst_row + x * 4
+            bgra_out[d0] = clamp_u8_i32((y0 + bu) >> 8)
+            bgra_out[d0 + 1] = clamp_u8_i32((y0 + guv) >> 8)
+            bgra_out[d0 + 2] = clamp_u8_i32((y0 + rv) >> 8)
+            bgra_out[d0 + 3] = 255
+
+            let y1 = nv12[y_row + x + 1].to_i32() << 8
+            let d1 = d0 + 4
+            bgra_out[d1] = clamp_u8_i32((y1 + bu) >> 8)
+            bgra_out[d1 + 1] = clamp_u8_i32((y1 + guv) >> 8)
+            bgra_out[d1 + 2] = clamp_u8_i32((y1 + rv) >> 8)
+            bgra_out[d1 + 3] = 255
+
+            x += 2
+        }
+    }
+}
+
+/// Converts planar YUV420P (`Y`, `U`, `V`) to BGRA32 (BT.601 integer math).
+pub fn yuv420_to_bgra(width: u32, height: u32, yuv: [u8], mut bgra_out: Vec<u8>) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let y_len = wu * hu
+    let uv_w = wu / 2
+    let uv_h = hu / 2
+    let uv_len = uv_w * uv_h
+    if yuv.len() < y_len + uv_len * 2 {
+        return
+    }
+    let u_base = y_len
+    let v_base = y_len + uv_len
+    let out_len = y_len * 4
+    if bgra_out.len() != out_len {
+        bgra_out.clear()
+        bgra_out.resize_u8(out_len, 255)
+    }
+    for y in 0..hu {
+        let y_row = y * wu
+        let c_row = (y >> 1) * uv_w
+        let dst_row = y_row * 4
+        let x: u64 = 0
+        while x + 1 < wu {
+            let cx = x >> 1
+            let u = yuv[u_base + c_row + cx].to_i32() - 128
+            let v = yuv[v_base + c_row + cx].to_i32() - 128
+            let rv = 359 * v
+            let guv = -88 * u - 183 * v
+            let bu = 454 * u
+
+            let y0 = yuv[y_row + x].to_i32() << 8
+            let d0 = dst_row + x * 4
+            bgra_out[d0] = clamp_u8_i32((y0 + bu) >> 8)
+            bgra_out[d0 + 1] = clamp_u8_i32((y0 + guv) >> 8)
+            bgra_out[d0 + 2] = clamp_u8_i32((y0 + rv) >> 8)
+            bgra_out[d0 + 3] = 255
+
+            let y1 = yuv[y_row + x + 1].to_i32() << 8
+            let d1 = d0 + 4
+            bgra_out[d1] = clamp_u8_i32((y1 + bu) >> 8)
+            bgra_out[d1 + 1] = clamp_u8_i32((y1 + guv) >> 8)
+            bgra_out[d1 + 2] = clamp_u8_i32((y1 + rv) >> 8)
+            bgra_out[d1 + 3] = 255
+
+            x += 2
+        }
+    }
+}
+
+/// Computes target `(dst_w, dst_h)` capping width to `max_w` while preserving exact aspect ratio
+/// and keeping even dimensions (returns original dimensions if `max_w == 0` or `src_w <= max_w`).
+pub fn fit_target_resolution(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
+    if max_w == 0 || src_w <= max_w || src_w == 0 || src_h == 0 {
+        return (src_w, src_h)
+    }
+    let dw = max_w & 0xfffffffe
+    let dh_raw = (src_h.to_u64() * dw.to_u64()) / src_w.to_u64()
+    let dh = (dh_raw.to_u32()) & 0xfffffffe
+    let safe_w: u32 = if dw >= 2 { dw } else { 2 }
+    let safe_h: u32 = if dh >= 2 { dh } else { 2 }
+    (safe_w, safe_h)
+}
+
+/// Fast nearest/point BGRA32 resizer for real-time screen scaling in pure Blood (zero FFI).
+pub fn scale_bgra_fast(src_w: u32, src_h: u32, src: [u8], dst_w: u32, dst_h: u32, mut dst: Vec<u8>) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let src_stride = sw * 4
+    let dst_stride = dw * 4
+    let out_len = dst_stride * dh
+    if dst.len() != out_len {
+        dst.clear()
+        dst.resize_u8(out_len, 255)
+    }
+    if sw == dw && sh == dh {
+        dst.copy_from_slice(0, src, 0, out_len)
+        return
+    }
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh
+        let s_row = sy * src_stride
+        let d_row = dy * dst_stride
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw
+            let si = s_row + sx * 4
+            let di = d_row + dx * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+        }
+    }
+}

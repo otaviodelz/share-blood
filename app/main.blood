@@ -1,5 +1,8 @@
 namespace app
 
+// OS-agnostic ShareBlood desktop entry point & event loop.
+// Zero OS-specific FFI lives here — everything dispatches cleanly through `app/platform/`.
+
 priv struct AppCli {
     server_addr: str
     auto_share: bool
@@ -7,6 +10,7 @@ priv struct AppCli {
     auto_watch: str
     quality: u8
     target_fps: u8
+    codec_mode: CodecMode
     show_help: bool
 }
 
@@ -22,6 +26,14 @@ priv fn parse_quality_arg(raw: str) -> u8 {
     }
 }
 
+priv fn parse_codec_arg(raw: str) -> CodecMode {
+    if (raw == "h264" || raw == "gpu") && platform_supports_h264() {
+        .H264Gpu
+    } else {
+        .BloodLz4
+    }
+}
+
 priv fn parse_app_cli(args: Vec<str>) -> AppCli {
     let server_addr = protocol.DEFAULT_ADDR
     let auto_share = false
@@ -29,6 +41,7 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
     let auto_watch = ""
     let quality: u8 = QUALITY_BALANCED
     let target_fps: u8 = FPS_60
+    let codec_mode = platform_default_codec()
     let show_help = false
 
     let i: u64 = 0
@@ -45,13 +58,16 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
             i += 1
         } else if a == "--portal" {
             auto_share = true
-            auto_portal = true
+            auto_portal = platform_supports_portal()
             i += 1
         } else if a == "--watch" && i + 1 < args.len() {
             auto_watch = args[i + 1].clone()
             i += 2
         } else if a == "--quality" && i + 1 < args.len() {
             quality = parse_quality_arg(args[i + 1])
+            i += 2
+        } else if a == "--codec" && i + 1 < args.len() {
+            codec_mode = parse_codec_arg(args[i + 1])
             i += 2
         } else if a == "--fps" && i + 1 < args.len() {
             let parsed = std.num.parse_u64(args[i + 1]) catch {
@@ -65,18 +81,19 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
         }
     }
 
-    AppCli { server_addr, auto_share, auto_portal, auto_watch, quality, target_fps, show_help }
+    AppCli { server_addr, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, show_help }
 }
 
-priv fn stop_active_session(mut state: AppState, stop_flag: view Shared<Atomic<bool>>) {
+priv fn stop_active_session(mut pw: PlatformWindow, mut state: AppState, stop_flag: view Shared<Atomic<bool>>) {
     stop_flag.with({ a => a.store(true, .Release) })
     state.has_frame = false
     state.fps_tenths = 0
     state.fps_window_frames = 0
+    pw.clear_video_frame()
 }
 
-priv fn refresh_window_list(mut state: AppState, runtime_dir: Option<str>, hypr_sig: Option<str>) needs { std.sys.Net, std.sys.Process, std.sys.Unix } {
-    state.windows = list_open_windows(runtime_dir, hypr_sig)
+priv fn refresh_window_list(mut state: AppState, runtime_dir: Option<str>, hypr_sig: Option<str>) needs { WinUser, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    state.windows = platform_list_windows(runtime_dir, hypr_sig)
     if state.windows.is_empty() {
         state.selected_win = 0
         state.win_scroll = 0
@@ -102,13 +119,18 @@ priv fn start_share(mut state: AppState, disp: DisplayEnv, cmd_sink: std.sync.Si
             .FullScreen
         }
         .Portal => {
-            state.active_source_label = "janela (portal)"
-            .Portal
+            if platform_supports_portal() {
+                state.active_source_label = "janela (portal)"
+                .Portal
+            } else {
+                state.active_source_label = "tela inteira"
+                .FullScreen
+            }
         }
         .Window => {
             if state.windows.is_empty() || state.selected_win >= state.windows.len() {
                 state.status_is_error = true
-                state.status_msg = "selecione uma janela na lista ou use PORTAL"
+                state.status_msg = "selecione uma janela na lista"
                 return
             }
             let win = state.windows[state.selected_win].clone()
@@ -127,6 +149,7 @@ priv fn start_share(mut state: AppState, disp: DisplayEnv, cmd_sink: std.sync.Si
         server_addr: state.server_input.clone()
         quality: state.quality
         target_fps: state.target_fps
+        codec_mode: state.codec_mode
         target: move target
         disp: disp.clone()
     })
@@ -136,81 +159,13 @@ priv fn start_watch(mut state: AppState, cmd_sink: std.sync.Sink<WorkerCmd>, sto
     stop_flag.with({ a => a.store(false, .Release) })
     state.mode = .Connecting
     state.status_is_error = false
-    state.status_msg = "Entrando na sala..."
+    state.status_msg = "entrando na sala..."
     state.has_frame = false
     state.viewers = 0
     let _ = cmd_sink.try_send(.StartWatch {
         server_addr: state.server_input.clone()
         code: state.code_input.clone()
     })
-}
-
-priv fn upload_frame_texture(ren: u64, mut state: AppState, width: u32, height: u32, format: FrameFormat, data: [u8]) needs { Sdl } {
-    if width == 0 || height == 0 {
-        return
-    }
-    let sdl_fmt: u32 = match format {
-        .Nv12 => SDL_PIXELFORMAT_NV12
-        .Yuv420 => SDL_PIXELFORMAT_IYUV
-        .Rgba => SDL_PIXELFORMAT_RGBA32
-    }
-    if state.tex == 0 || state.tex_fmt != sdl_fmt || state.tex_w != width || state.tex_h != height {
-        if state.tex != 0 {
-            Sdl.destroy_texture(state.tex)
-            state.tex = 0
-        }
-        let tex = Sdl.create_texture(ren, sdl_fmt, SDL_TEXTUREACCESS_STREAMING, width.to_i32(), height.to_i32())
-        if tex == 0 {
-            return
-        }
-        let _ = Sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
-        state.tex = tex
-        state.tex_fmt = sdl_fmt
-        state.tex_w = width
-        state.tex_h = height
-    }
-    match format {
-        .Nv12 => {
-            let wu = width.to_u64()
-            let hu = height.to_u64()
-            let y_len = wu * hu
-            let uv_len = wu * (hu / 2)
-            if data.len() < y_len + uv_len {
-                return
-            }
-            let y_plane = data[0..y_len]
-            let uv_plane = data[y_len..(y_len + uv_len)]
-            if Sdl.update_nv_texture(state.tex, 0, y_plane, width.to_i32(), uv_plane, width.to_i32()) {
-                state.has_frame = true
-            }
-        }
-        .Yuv420 => {
-            let wu = width.to_u64()
-            let hu = height.to_u64()
-            let y_len = wu * hu
-            let uv_len = (wu / 2) * (hu / 2)
-            if data.len() < y_len + uv_len * 2 {
-                return
-            }
-            let y_plane = data[0..y_len]
-            let u_plane = data[y_len..(y_len + uv_len)]
-            let v_plane = data[(y_len + uv_len)..(y_len + uv_len * 2)]
-            let uv_pitch = (width / 2).to_i32()
-            if Sdl.update_yuv_texture(state.tex, 0, y_plane, width.to_i32(), u_plane, uv_pitch, v_plane, uv_pitch) {
-                state.has_frame = true
-            }
-        }
-        .Rgba => {
-            let expected = width.to_u64() * height.to_u64() * 4
-            if data.len() < expected {
-                return
-            }
-            let pitch = (width * 4).to_i32()
-            if Sdl.update_texture(state.tex, 0, data, pitch) {
-                state.has_frame = true
-            }
-        }
-    }
 }
 
 priv fn note_frame_tick(mut state: AppState, now_ns: u64, payload_bytes: u64) -> bool {
@@ -235,15 +190,13 @@ priv fn note_frame_tick(mut state: AppState, now_ns: u64, payload_bytes: u64) ->
     changed
 }
 
-/// Drains worker events into `state` and returns `(needs_redraw, got_video_frame)`.
 priv fn drain_worker_events(
-    ren: u64,
-    win: u64,
+    mut pw: PlatformWindow,
     mut state: AppState,
     ev_ch: std.sync.Channel<WorkerEvent>,
     recycle_sink: std.sync.Sink<Vec<u8>>,
     now_ns: u64
-) -> (bool, bool) needs { Sdl } {
+) -> (bool, bool) needs { Sdl, WinUser } {
     let dirty = false
     let latest_frame: Option<(u32, u32, FrameFormat, Vec<u8>)> = .None
     loop {
@@ -269,13 +222,7 @@ priv fn drain_worker_events(
                 state.fps_window_frames = 0
                 state.fps_tenths = 0
                 dirty = true
-                let title = "ShareBlood - Compartilhando (${protocol.format_code(code)})"
-                provide { std.mem.Arena } {
-                    let cs = try std.ffi.CStr.from_str(title)
-                    if cs is .Ok(c) {
-                        let _ = Sdl.set_window_title(win, c)
-                    }
-                }
+                pw.set_title("ShareBlood - Compartilhando (${protocol.format_code(code)})")
             }
             .WatchJoined { code, viewers } => {
                 state.mode = .Watching
@@ -287,13 +234,7 @@ priv fn drain_worker_events(
                 state.fps_window_frames = 0
                 state.fps_tenths = 0
                 dirty = true
-                let title = "ShareBlood - Assistindo (${protocol.format_code(code)})"
-                provide { std.mem.Arena } {
-                    let cs = try std.ffi.CStr.from_str(title)
-                    if cs is .Ok(c) {
-                        let _ = Sdl.set_window_title(win, c)
-                    }
-                }
+                pw.set_title("ShareBlood - Assistindo (${protocol.format_code(code)})")
             }
             .ViewerCountUpdated { count } => {
                 state.viewers = count
@@ -325,16 +266,12 @@ priv fn drain_worker_events(
                 state.status_msg = message
                 state.status_is_error = is_error
                 dirty = true
+                pw.clear_video_frame()
                 if state.fullscreen {
                     state.fullscreen = false
-                    let _ = Sdl.set_window_fullscreen(win, false)
+                    pw.set_fullscreen(false)
                 }
-                provide { std.mem.Arena } {
-                    let cs = try std.ffi.CStr.from_str("ShareBlood")
-                    if cs is .Ok(c) {
-                        let _ = Sdl.set_window_title(win, c)
-                    }
-                }
+                pw.set_title("ShareBlood")
             }
         }
     }
@@ -342,14 +279,18 @@ priv fn drain_worker_events(
     let got_frame = false
     if latest_frame is .Some((w, h, fmt, data)) {
         got_frame = true
-        upload_frame_texture(ren, mut state, w, h, fmt, data)
+        if pw.upload_video_frame(w, h, fmt, data) {
+            state.tex_w = w
+            state.tex_h = h
+            state.has_frame = true
+        }
         let _ = recycle_sink.try_send(move data)
     }
     (dirty, got_frame)
 }
 
 priv fn handle_click(
-    win: u64,
+    mut pw: PlatformWindow,
     mut state: AppState,
     disp: DisplayEnv,
     runtime_dir: Option<str>,
@@ -360,7 +301,7 @@ priv fn handle_click(
     cmd_sink: std.sync.Sink<WorkerCmd>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Sdl, std.sys.Net, std.sys.Process, std.sys.Unix } {
+) needs { Sdl, WinUser, WinKernel, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let lay = compute_layout(state.win_w, state.win_h, state.mode, state.source_tab)
 
     match state.mode {
@@ -380,7 +321,7 @@ priv fn handle_click(
                 return
             }
             if state.tab is .Watch && rect_contains(lay.paste_btn, px, py) {
-                let clip = clipboard_get()
+                let clip = pw.clipboard_get()
                 state.code_input = ""
                 append_filtered(mut state.code_input, clip, 8, true)
                 state.focus = .Code
@@ -402,7 +343,7 @@ priv fn handle_click(
                     refresh_window_list(mut state, runtime_dir, hypr_sig)
                     return
                 }
-                if rect_contains(lay.src_portal, px, py) {
+                if platform_supports_portal() && rect_contains(lay.src_portal, px, py) {
                     state.source_tab = .Portal
                     state.status_is_error = false
                     return
@@ -423,36 +364,20 @@ priv fn handle_click(
                     }
                     return
                 }
-                if rect_contains(lay.q_fast, px, py) {
-                    state.quality = QUALITY_FAST
-                    return
-                }
-                if rect_contains(lay.q_bal, px, py) {
-                    state.quality = QUALITY_BALANCED
-                    return
-                }
-                if rect_contains(lay.q_high, px, py) {
-                    state.quality = QUALITY_HIGH
-                    return
-                }
-                if rect_contains(lay.q_native, px, py) {
-                    state.quality = QUALITY_NATIVE
-                    return
-                }
-                if rect_contains(lay.fps_30, px, py) {
-                    state.target_fps = FPS_30
-                    return
-                }
-                if rect_contains(lay.fps_60, px, py) {
-                    state.target_fps = FPS_60
-                    return
-                }
+                if rect_contains(lay.q_fast, px, py) { state.quality = QUALITY_FAST; return }
+                if rect_contains(lay.q_bal, px, py) { state.quality = QUALITY_BALANCED; return }
+                if rect_contains(lay.q_high, px, py) { state.quality = QUALITY_HIGH; return }
+                if rect_contains(lay.q_native, px, py) { state.quality = QUALITY_NATIVE; return }
+                if rect_contains(lay.fps_30, px, py) { state.target_fps = FPS_30; return }
+                if rect_contains(lay.fps_60, px, py) { state.target_fps = FPS_60; return }
+                if rect_contains(lay.codec_lz4, px, py) { state.codec_mode = .BloodLz4; return }
+                if platform_supports_h264() && rect_contains(lay.codec_h264, px, py) { state.codec_mode = .H264Gpu; return }
                 if rect_contains(lay.primary_btn, px, py) {
                     start_share(mut state, disp, cmd_sink, stop_flag)
                     return
                 }
             } else {
-                let watch_btn = SdlFRect { x: lay.primary_btn.x, y: lay.code_box.y + lay.code_box.h + 48.0, w: 260.0, h: 42.0 }
+                let watch_btn = Rect { x: lay.primary_btn.x, y: lay.code_box.y + lay.code_box.h + 48.0, w: 260.0, h: 42.0 }
                 if rect_contains(watch_btn, px, py) {
                     start_watch(mut state, cmd_sink, stop_flag)
                     return
@@ -462,37 +387,38 @@ priv fn handle_click(
         }
         .Connecting => {
             if rect_contains(lay.stop_btn, px, py) {
-                stop_active_session(mut state, stop_flag)
+                stop_active_session(mut pw, mut state, stop_flag)
             }
         }
         .Sharing => {
             if rect_contains(lay.copy_btn, px, py) {
                 let pretty = protocol.format_code(state.active_code)
-                if clipboard_set(pretty) {
+                if pw.clipboard_set(pretty) {
                     state.copied_until_ns = now_ns + 2_000_000_000
                 }
             } else if rect_contains(lay.preview_btn, px, py) {
                 state.host_preview = !state.host_preview
                 if !state.host_preview {
                     state.has_frame = false
+                    pw.clear_video_frame()
                 }
                 preview_flag.with({ a => a.store(state.host_preview, .Release) })
             } else if rect_contains(lay.stop_btn, px, py) {
-                stop_active_session(mut state, stop_flag)
+                stop_active_session(mut pw, mut state, stop_flag)
             }
         }
         .Watching => {
             if rect_contains(lay.fullscreen_btn, px, py) {
                 state.fullscreen = !state.fullscreen
-                let _ = Sdl.set_window_fullscreen(win, state.fullscreen)
+                pw.set_fullscreen(state.fullscreen)
             } else if rect_contains(lay.stop_btn, px, py) {
-                stop_active_session(mut state, stop_flag)
+                stop_active_session(mut pw, mut state, stop_flag)
             }
         }
     }
 }
 
-priv fn run_sdl_loop(
+priv fn run_ui_loop(
     cli: AppCli,
     disp: DisplayEnv,
     runtime_dir: Option<str>,
@@ -502,43 +428,18 @@ priv fn run_sdl_loop(
     recycle_sink: std.sync.Sink<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> u8 needs { Ft, Sdl, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
-    if !Sdl.init(SDL_INIT_VIDEO) {
-        std.sys.Stdio.eprintln("Falha ao inicializar SDL3 video")
-        return 1
+) -> u8 needs { Ft, Sdl, WinUser, WinGdi, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+    let pw_opt = PlatformWindow.open("ShareBlood", 1120, 740)
+    let pw = match move pw_opt {
+        .Some(w) => w
+        .None => return 1
     }
-    defer Sdl.quit()
-
-    let win: u64 = provide { std.mem.Arena } {
-        let title_cs = try std.ffi.CStr.from_str("ShareBlood")
-        match title_cs {
-            .Ok(c) => Sdl.create_window(c, 1120, 740, SDL_WINDOW_RESIZABLE)
-            .Err(_) => 0
-        }
-    }
-    if win == 0 {
-        std.sys.Stdio.eprintln("Falha ao criar janela SDL3")
-        return 1
-    }
-    defer Sdl.destroy_window(win)
-
-    let ren = Sdl.create_renderer(win, .None)
-    if ren == 0 {
-        std.sys.Stdio.eprintln("Falha ao criar renderer SDL3")
-        return 1
-    }
-    defer Sdl.destroy_renderer(ren)
-
-    let _ = Sdl.set_draw_blend_mode(ren, SDL_BLENDMODE_BLEND)
-    let _ = Sdl.start_text_input(win)
-    defer { let _ = Sdl.stop_text_input(win) }
-
-    let assets = UiAssets.load(ren)
-    defer assets.destroy()
+    defer pw.close()
 
     let state = AppState.new(cli.server_addr)
     state.quality = cli.quality
     state.target_fps = cli.target_fps
+    state.codec_mode = cli.codec_mode
     if cli.auto_portal {
         state.source_tab = .Portal
     }
@@ -553,22 +454,16 @@ priv fn run_sdl_loop(
         start_watch(mut state, cmd_sink, stop_flag)
     }
 
-    let ev = SdlEventBuf.zero()
     let running = true
     let needs_redraw = true
     let prev_copied_active = false
 
     while running {
-        let out_w: i32 = 1120
-        let out_h: i32 = 740
-        if Sdl.get_window_size(win, mut out_w, mut out_h) {
-            let fw = out_w.to_f32()
-            let fh = out_h.to_f32()
-            if fw != state.win_w || fh != state.win_h {
-                state.win_w = fw
-                state.win_h = fh
-                needs_redraw = true
-            }
+        let (fw, fh) = pw.size()
+        if fw != state.win_w || fh != state.win_h {
+            state.win_w = fw
+            state.win_h = fh
+            needs_redraw = true
         }
 
         let now_ns = std.sys.Clock.now()
@@ -578,89 +473,112 @@ priv fn run_sdl_loop(
             needs_redraw = true
         }
 
-        while Sdl.poll_event(mut ev) {
+        while pw.poll_event() is .Some(ev) {
             needs_redraw = true
-            let kind = ev.event_type()
-            if kind == SDL_EVENT_QUIT || kind == SDL_EVENT_WINDOW_CLOSE_REQUESTED {
-                running = false
-            } else if kind == SDL_EVENT_MOUSE_MOTION {
-                state.mouse_x = ev.mouse_motion_x()
-                state.mouse_y = ev.mouse_motion_y()
-            } else if kind == SDL_EVENT_MOUSE_WHEEL && state.mode is .Idle && state.tab is .Share && state.source_tab is .Window {
-                let wy = ev.wheel_y()
-                let total = state.windows.len()
-                let max_scroll: u64 = if total > WIN_LIST_VISIBLE { total - WIN_LIST_VISIBLE } else { 0 }
-                if wy < 0.0 && state.win_scroll < max_scroll {
-                    state.win_scroll += 1
-                } else if wy > 0.0 && state.win_scroll > 0 {
-                    state.win_scroll -= 1
+            match move ev {
+                .Quit => {
+                    running = false
                 }
-            } else if kind == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.mouse_button() == 1 {
-                let bx = ev.mouse_button_x()
-                let by = ev.mouse_button_y()
-                state.mouse_x = bx
-                state.mouse_y = by
-                handle_click(win, mut state, disp, runtime_dir, hypr_sig, bx, by, now_ns, cmd_sink, preview_flag, stop_flag)
-            } else if kind == SDL_EVENT_TEXT_INPUT && state.mode is .Idle {
-                let typed = read_cstr_lossy(ev.text_ptr(), 64)
-                if state.focus is .Server {
-                    append_filtered(mut state.server_input, typed, 64, false)
-                } else if state.focus is .Code {
-                    append_filtered(mut state.code_input, typed, 8, true)
+                .MouseMove { x, y } => {
+                    state.mouse_x = x
+                    state.mouse_y = y
                 }
-            } else if kind == SDL_EVENT_KEY_DOWN {
-                let key = ev.key_code()
-                let mods = ev.key_mod()
-                let ctrl = (mods & SDL_KMOD_CTRL) != 0
-
-                if key == SDLK_F11 && state.mode is .Watching {
-                    state.fullscreen = !state.fullscreen
-                    let _ = Sdl.set_window_fullscreen(win, state.fullscreen)
-                } else if key == SDLK_ESCAPE && state.fullscreen {
-                    state.fullscreen = false
-                    let _ = Sdl.set_window_fullscreen(win, false)
-                } else if state.mode is .Sharing && ctrl && key == SDLK_C {
-                    let pretty = protocol.format_code(state.active_code)
-                    if clipboard_set(pretty) {
-                        state.copied_until_ns = now_ns + 2_000_000_000
+                .MouseWheel { dy } => {
+                    if state.mode is .Idle && state.tab is .Share && state.source_tab is .Window {
+                        let total = state.windows.len()
+                        let max_scroll: u64 = if total > WIN_LIST_VISIBLE { total - WIN_LIST_VISIBLE } else { 0 }
+                        if dy < 0.0 && state.win_scroll < max_scroll {
+                            state.win_scroll += 1
+                        } else if dy > 0.0 && state.win_scroll > 0 {
+                            state.win_scroll -= 1
+                        }
                     }
-                } else if state.mode is .Idle {
-                    if key == SDLK_BACKSPACE {
+                }
+                .MouseDownLeft { x, y } => {
+                    state.mouse_x = x
+                    state.mouse_y = y
+                    handle_click(mut pw, mut state, disp, runtime_dir, hypr_sig, x, y, now_ns, cmd_sink, preview_flag, stop_flag)
+                }
+                .TextInput { text } => {
+                    if state.mode is .Idle {
                         if state.focus is .Server {
-                            state.server_input = pop_char(state.server_input)
+                            append_filtered(mut state.server_input, text, 64, false)
                         } else if state.focus is .Code {
-                            state.code_input = pop_char(state.code_input)
+                            append_filtered(mut state.code_input, text, 8, true)
                         }
-                    } else if key == SDLK_TAB {
-                        if state.tab is .Watch {
-                            state.focus = if state.focus is .Server { .Code } else { .Server }
-                        } else {
-                            state.focus = .Server
+                    }
+                }
+                .KeyDown { key } => {
+                    match key {
+                        .F11 => {
+                            if state.mode is .Watching {
+                                state.fullscreen = !state.fullscreen
+                                pw.set_fullscreen(state.fullscreen)
+                            }
                         }
-                    } else if key == SDLK_RETURN {
-                        if state.tab is .Watch {
-                            start_watch(mut state, cmd_sink, stop_flag)
-                        } else {
-                            start_share(mut state, disp, cmd_sink, stop_flag)
+                        .Escape => {
+                            if state.fullscreen {
+                                state.fullscreen = false
+                                pw.set_fullscreen(false)
+                            }
                         }
-                    } else if ctrl && key == SDLK_V {
-                        let clip = clipboard_get()
-                        if state.focus is .Server {
-                            append_filtered(mut state.server_input, clip, 64, false)
-                        } else if state.focus is .Code {
-                            append_filtered(mut state.code_input, clip, 8, true)
+                        .Copy => {
+                            if state.mode is .Sharing {
+                                let pretty = protocol.format_code(state.active_code)
+                                if pw.clipboard_set(pretty) {
+                                    state.copied_until_ns = now_ns + 2_000_000_000
+                                }
+                            }
                         }
+                        .Backspace => {
+                            if state.mode is .Idle {
+                                if state.focus is .Server {
+                                    state.server_input = pop_char(state.server_input)
+                                } else if state.focus is .Code {
+                                    state.code_input = pop_char(state.code_input)
+                                }
+                            }
+                        }
+                        .Tab => {
+                            if state.mode is .Idle {
+                                if state.tab is .Watch {
+                                    state.focus = if state.focus is .Server { .Code } else { .Server }
+                                } else {
+                                    state.focus = .Server
+                                }
+                            }
+                        }
+                        .Return => {
+                            if state.mode is .Idle {
+                                if state.tab is .Watch {
+                                    start_watch(mut state, cmd_sink, stop_flag)
+                                } else {
+                                    start_share(mut state, disp, cmd_sink, stop_flag)
+                                }
+                            }
+                        }
+                        .Paste => {
+                            if state.mode is .Idle {
+                                let clip = pw.clipboard_get()
+                                if state.focus is .Server {
+                                    append_filtered(mut state.server_input, clip, 64, false)
+                                } else if state.focus is .Code {
+                                    append_filtered(mut state.code_input, clip, 8, true)
+                                }
+                            }
+                        }
+                        .None => ()
                     }
                 }
             }
         }
 
-        let (worker_dirty, got_frame) = drain_worker_events(ren, win, mut state, ev_ch, recycle_sink, now_ns)
+        let (worker_dirty, got_frame) = drain_worker_events(mut pw, mut state, ev_ch, recycle_sink, now_ns)
         if worker_dirty {
             needs_redraw = true
         }
         if needs_redraw {
-            render_app(ren, assets, state, now_ns)
+            render_app(mut pw, state, now_ns)
             needs_redraw = false
         }
         let delay_ms: u32 = if got_frame {
@@ -670,12 +588,9 @@ priv fn run_sdl_loop(
         } else {
             16
         }
-        Sdl.delay(delay_ms)
+        platform_delay(delay_ms)
     }
 
-    if state.tex != 0 {
-        Sdl.destroy_texture(state.tex)
-    }
     0
 }
 
@@ -684,7 +599,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
     let cli = parse_app_cli(std.os.args())
     if cli.show_help {
         let _ = std.sys.Stdio.write_out_or_broken_pipe(
-            "ShareBlood Desktop App\nUso: app [--server HOST:PORTA] [--quality rapida|media|alta|nativa] [--fps 30|60] [--share | --portal | --watch CODIGO]\n"
+            "ShareBlood Desktop App (Linux + Windows)\nUso: app [--server HOST:PORTA] [--quality rapida|media|alta|nativa] [--fps 30|60] [--codec lz4|h264] [--share | --portal | --watch CODIGO]\n"
         ) catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
@@ -711,13 +626,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
                 let ev_sink = ev_ch.sink()
                 let pf = preview_flag.share()
                 let sf = stop_flag.share()
-                provide { Av, MemCpy } {
+                provide { Av, MemCpy, WinUser, WinGdi } {
                     run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move sf)
                 }
             }
 
-            provide { Ft, Sdl } {
-                exit_code = run_sdl_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, stop_flag)
+            provide { Ft, Sdl, WinUser, WinGdi, WinKernel } {
+                exit_code = run_ui_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, stop_flag)
             }
 
             stop_flag.with({ a => a.store(true, .Release) })

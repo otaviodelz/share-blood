@@ -1,0 +1,66 @@
+name: Build & Test (Linux + Windows)
+
+on:
+  push:
+    branches: [main, perf/optimize-pipeline]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native Linux deps (Clang, SDL3/FreeType/FFmpeg dev)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libfreetype-dev libavcodec-dev libavutil-dev curl
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check & test workspace
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Build relay server
+        run: blood build server.main -o share-blood-server
+
+      - name: Verify Windows LLVM IR cross-target emission
+        run: |
+          blood build server.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-server-ir
+          blood build app.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-app-ir
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (Windows)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
+          pwsh -File install.ps1 -Version latest
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Check, test, and build standalone Windows executables (zero third-party DLLs)
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+          blood build server.main -o share-blood-server.exe
+          blood build app.main -o share-blood-app.exe
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-blood-windows-x64
+          path: |
+            share-blood-server.exe
+            share-blood-app.exe

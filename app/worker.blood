@@ -1,7 +1,17 @@
 namespace app
 
+// OS-agnostic background networking & codec worker.
+// Supports 100% pure-Blood Tile-Delta + LZ4 (Linux <-> Windows) and Linux VAAPI H.264 GPU.
+
 pub enum WorkerCmd {
-    StartShare { server_addr: str, quality: u8, target_fps: u8, target: CaptureTarget, disp: DisplayEnv }
+    StartShare {
+        server_addr: str
+        quality: u8
+        target_fps: u8
+        codec_mode: CodecMode
+        target: CaptureTarget
+        disp: DisplayEnv
+    }
     StartWatch { server_addr: str, code: str }
     Shutdown
 }
@@ -106,17 +116,165 @@ priv fn compact_cursor(mut buf: std.bytes.Bytes, mut pos: u64) {
     }
 }
 
-/// Primary zero-ffmpeg, zero-alloc GPU H.264 Annex-B streaming loop!
-/// - Parses exact `(width, height)` directly from SPS bits in <1us (never opens libavcodec when preview is OFF!).
-/// - Writes each Annex-B Access Unit directly into the reusable `tx` buffer right after the 25-byte frame header.
-/// - Uses cursor-based ring compaction (avoids memmove on every frame).
-/// - Opens/closes the preview decoder dynamically on demand when the user toggles `prévia: ON/OFF`.
-priv fn h264_share_loop(
+/// Encodes one BGRA32 frame via pure-Blood Tile-Delta + LZ4 directly into `tx` and sends it over `fd`.
+/// Returns `false` if the socket connection was lost.
+priv fn transmit_bgra_tile_frame(
+    fd: std.os.Fd,
+    mut seq: u64,
+    width: u32,
+    height: u32,
+    bgra: [u8],
+    mut enc: protocol.TileEncoder,
+    mut tx: std.bytes.Bytes,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let frame_hdr_total = protocol.HEADER_LEN + protocol.FRAME_META_LEN
+    tx.clear()
+    tx.resize(frame_hdr_total, 0)
+
+    let enc_res = enc.encode_bgra_into(width, height, bgra, false, mut tx)
+    match enc_res {
+        .Unchanged => {
+            // Static screen: 0 bytes transmitted over wire!
+            push_event(ev_sink, .FrameSent { seq, width, height, payload_bytes: 0 })
+            return true
+        }
+        .Encoded { is_key, .. } => {
+            seq += 1
+            let payload_len = tx.len() - frame_hdr_total
+            let codec: u8 = if is_key { protocol.CODEC_TILE_KEY } else { protocol.CODEC_TILE_DELTA }
+
+            tx.set(0, protocol.MAGIC_0)
+            tx.set(1, protocol.MAGIC_1)
+            tx.set(2, protocol.TAG_FRAME)
+            tx.set(3, 0)
+            tx.put_u32_be(4, (protocol.FRAME_META_LEN + payload_len).to_u32())
+            tx.put_u64_be(8, seq)
+            tx.put_u32_be(16, width)
+            tx.put_u32_be(20, height)
+            tx.set(24, codec)
+
+            if !write_all_nb(fd, tx, stop_flag) {
+                return false
+            }
+
+            let want_preview = preview_flag.with({ a => a.load(.Acquire) })
+            if want_preview {
+                let needed = width.to_u64() * height.to_u64() * 4
+                let preview_buf = take_frame_buf(recycle_ch, needed)
+                if preview_buf.len() != needed {
+                    preview_buf.clear()
+                    preview_buf.resize_u8(needed, 255)
+                }
+                preview_buf.copy_from_slice(0, bgra, 0, needed)
+                push_event(ev_sink, .FrameReady {
+                    seq
+                    width
+                    height
+                    payload_bytes: payload_len
+                    format: .Bgra
+                    data: move preview_buf
+                })
+            } else {
+                push_event(ev_sink, .FrameSent {
+                    seq
+                    width
+                    height
+                    payload_bytes: payload_len
+                })
+            }
+            true
+        }
+    }
+}
+
+/// 100% Pure-Blood Windows native capture + Tile-Delta LZ4 streaming loop (zero ffmpeg, zero third-party DLLs!).
+priv fn win_tile_share_loop(
     fd: std.os.Fd,
     mut reader: protocol.ConnReader,
     mut tx: std.bytes.Bytes,
     quality: u8,
     target_fps: u8,
+    target: CaptureTarget,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { WinUser, WinGdi, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let fps = normalize_target_fps(target_fps)
+    let frame_period_ns: u64 = if fps == FPS_60 { 16_666_667 } else { 33_333_333 }
+    let prof = capture_profile(quality)
+
+    let enc = protocol.TileEncoder.new()
+    enc.key_interval = fps.to_u64() * 2
+    let ctrl_tx = std.bytes.Bytes.with_capacity(64)
+    let raw_bgra = Vec.with_capacity<u8>(1920 * 1080 * 4)
+    let scaled_bgra = Vec.with_capacity<u8>(1280 * 720 * 4)
+    let seq: u64 = 0
+    let fail_streak: u64 = 0
+
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            return true
+        }
+        let t0 = std.sys.Clock.now()
+
+        if poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag) is .Some(err_msg) {
+            push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
+            return true
+        }
+
+        let cap_opt = platform_capture_win_bgra(target, mut raw_bgra)
+        match cap_opt {
+            .Some((sw, sh)) => {
+                fail_streak = 0
+                let (dw, dh) = protocol.fit_target_resolution(sw, sh, prof.max_w)
+                let ok: bool = if dw == sw && dh == sh {
+                    transmit_bgra_tile_frame(fd, mut seq, sw, sh, raw_bgra, mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag)
+                } else {
+                    protocol.scale_bgra_fast(sw, sh, raw_bgra, dw, dh, mut scaled_bgra)
+                    transmit_bgra_tile_frame(fd, mut seq, dw, dh, scaled_bgra, mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag)
+                }
+                if !ok {
+                    push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+                    return true
+                }
+            }
+            .None => {
+                fail_streak += 1
+                if fail_streak > 45 {
+                    push_event(ev_sink, .SessionEnded { message: "janela fechada ou captura Win32 indisponivel", is_error: true })
+                    return true
+                }
+            }
+        }
+
+        let elapsed = std.sys.Clock.now() - t0
+        if elapsed < frame_period_ns {
+            let sleep_ms = (frame_period_ns - elapsed) / 1_000_000
+            if sleep_ms > 0 {
+                let slept = try std.tasks.sleep(std.time.millis(sleep_ms.to_i64()))
+                if slept.is_err() {
+                    return true
+                }
+            }
+        }
+    }
+}
+
+/// Linux streaming loop supporting BOTH:
+/// - `CodecMode.H264Gpu`: zero-alloc GPU H.264 Annex-B direct passthrough (Linux <-> Linux)
+/// - `CodecMode.BloodLz4`: decodes GSR capture -> pure-Blood Tile-Delta + LZ4 (Linux <-> Windows!)
+priv fn linux_stream_share_loop(
+    fd: std.os.Fd,
+    mut reader: protocol.ConnReader,
+    mut tx: std.bytes.Bytes,
+    quality: u8,
+    target_fps: u8,
+    codec_mode: CodecMode,
     target: CaptureTarget,
     disp: DisplayEnv,
     ev_sink: std.sync.Sink<WorkerEvent>,
@@ -144,14 +302,21 @@ priv fn h264_share_loop(
     let stream_pos: u64 = 0
     let ctrl_tx = std.bytes.Bytes.with_capacity(64)
     let splitter = H264Splitter.new()
-    let preview_dec = H264Decoder.empty()
-    defer preview_dec.close()
+    let h264_dec = H264Decoder.empty()
+    defer h264_dec.close()
+
+    let tile_enc = protocol.TileEncoder.new()
+    tile_enc.key_interval = normalize_target_fps(target_fps).to_u64() * 2
+    let yuv_scratch = Vec.with_capacity<u8>(1280 * 720 * 3 / 2)
+    let bgra_scratch = Vec.with_capacity<u8>(1280 * 720 * 4)
+    let au_scratch = std.bytes.Bytes.with_capacity(131072)
 
     let seq: u64 = 0
     let idle_reads: u64 = 0
     let is_portal = target is .Portal
     let max_startup_idle: u64 = if is_portal { 1500 } else { 175 }
     let preview_synced = false
+    let tile_synced = false
     let frame_hdr_total = protocol.HEADER_LEN + protocol.FRAME_META_LEN
 
     loop {
@@ -201,77 +366,123 @@ priv fn h264_share_loop(
             }
         }
 
-        // Extract and transmit every complete Annex-B Access Unit with ZERO heap allocation per frame!
         loop {
             let avail = stream_buf.view_range(stream_pos, stream_buf.len())
-            // Reserve 25-byte protocol header at front of `tx`, append AU bytes right after it.
-            tx.clear()
-            tx.resize(frame_hdr_total, 0)
-            let step = splitter.extract_into(avail, mut tx)
-            match step {
-                .NeedMore { discard_prefix } => {
-                    stream_pos += discard_prefix
-                    break
-                }
-                .Ready { is_key, consumed } => {
-                    stream_pos += consumed
-                    seq += 1
-                    let au_len = tx.len() - frame_hdr_total
-                    let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
-
-                    // Fill 8-byte wire header + 17-byte frame metadata in-place (zero copy!).
-                    tx.set(0, protocol.MAGIC_0)
-                    tx.set(1, protocol.MAGIC_1)
-                    tx.set(2, protocol.TAG_FRAME)
-                    tx.set(3, 0)
-                    tx.put_u32_be(4, (protocol.FRAME_META_LEN + au_len).to_u32())
-                    tx.put_u64_be(8, seq)
-                    tx.put_u32_be(16, splitter.width)
-                    tx.put_u32_be(20, splitter.height)
-                    tx.set(24, codec)
-
-                    if !write_all_nb(fd, tx, stop_flag) {
-                        push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-                        return true
+            if codec_mode is .BloodLz4 {
+                au_scratch.clear()
+                let step = splitter.extract_into(avail, mut au_scratch)
+                match step {
+                    .NeedMore { discard_prefix } => {
+                        stream_pos += discard_prefix
+                        break
                     }
-
-                    // Dynamic on-demand local preview: 0 RAM & 0 CPU when preview is OFF!
-                    let want_preview = preview_flag.with({ a => a.load(.Acquire) })
-                    if !want_preview {
-                        preview_synced = false
-                        if preview_dec.is_open() {
-                            preview_dec.close()
+                    .Ready { is_key, consumed } => {
+                        stream_pos += consumed
+                        if is_key {
+                            tile_synced = true
                         }
-                    } else if preview_synced || is_key {
-                        if !preview_dec.is_open() {
+                        if !tile_synced {
+                            continue
+                        }
+                        if !h264_dec.is_open() {
                             if H264Decoder.open() is .Some(opened) {
-                                preview_dec = opened
+                                h264_dec = opened
                             }
                         }
-                        if preview_dec.is_open() {
-                            let buf = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
-                            let au_view = tx.view_range(frame_hdr_total, tx.len())
-                            if preview_dec.decode(au_view, mut buf) is .Some((dw, dh, fmt)) {
-                                preview_synced = true
-                                push_event(ev_sink, .FrameReady {
-                                    seq
-                                    width: dw
-                                    height: dh
-                                    payload_bytes: au_len
-                                    format: fmt
-                                    data: move buf
-                                })
-                                continue
+                        if h264_dec.is_open() {
+                            if h264_dec.decode(au_scratch.view_of(), mut yuv_scratch) is .Some((dw, dh, fmt)) {
+                                match fmt {
+                                    .Nv12 => protocol.nv12_to_bgra(dw, dh, yuv_scratch, mut bgra_scratch)
+                                    .Yuv420 => protocol.yuv420_to_bgra(dw, dh, yuv_scratch, mut bgra_scratch)
+                                    .Rgba => protocol.rgba_to_bgra(yuv_scratch, mut bgra_scratch)
+                                    .Bgra => {
+                                        let n = yuv_scratch.len()
+                                        if bgra_scratch.len() != n {
+                                            bgra_scratch.clear()
+                                            bgra_scratch.resize_u8(n, 255)
+                                        }
+                                        bgra_scratch.copy_from_slice(0, yuv_scratch, 0, n)
+                                    }
+                                }
+                                if !transmit_bgra_tile_frame(
+                                    fd, mut seq, dw, dh, bgra_scratch,
+                                    mut tile_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                                ) {
+                                    push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+                                    return true
+                                }
                             }
                         }
                     }
+                }
+            } else {
+                // Zero-alloc H.264 GPU passthrough mode!
+                tx.clear()
+                tx.resize(frame_hdr_total, 0)
+                let step = splitter.extract_into(avail, mut tx)
+                match step {
+                    .NeedMore { discard_prefix } => {
+                        stream_pos += discard_prefix
+                        break
+                    }
+                    .Ready { is_key, consumed } => {
+                        stream_pos += consumed
+                        seq += 1
+                        let au_len = tx.len() - frame_hdr_total
+                        let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
 
-                    push_event(ev_sink, .FrameSent {
-                        seq
-                        width: splitter.width
-                        height: splitter.height
-                        payload_bytes: au_len
-                    })
+                        tx.set(0, protocol.MAGIC_0)
+                        tx.set(1, protocol.MAGIC_1)
+                        tx.set(2, protocol.TAG_FRAME)
+                        tx.set(3, 0)
+                        tx.put_u32_be(4, (protocol.FRAME_META_LEN + au_len).to_u32())
+                        tx.put_u64_be(8, seq)
+                        tx.put_u32_be(16, splitter.width)
+                        tx.put_u32_be(20, splitter.height)
+                        tx.set(24, codec)
+
+                        if !write_all_nb(fd, tx, stop_flag) {
+                            push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+                            return true
+                        }
+
+                        let want_preview = preview_flag.with({ a => a.load(.Acquire) })
+                        if !want_preview {
+                            preview_synced = false
+                            if h264_dec.is_open() {
+                                h264_dec.close()
+                            }
+                        } else if preview_synced || is_key {
+                            if !h264_dec.is_open() {
+                                if H264Decoder.open() is .Some(opened) {
+                                    h264_dec = opened
+                                }
+                            }
+                            if h264_dec.is_open() {
+                                let buf = take_frame_buf(recycle_ch, 1280 * 720 * 3 / 2)
+                                let au_view = tx.view_range(frame_hdr_total, tx.len())
+                                if h264_dec.decode(au_view, mut buf) is .Some((dw, dh, fmt)) {
+                                    preview_synced = true
+                                    push_event(ev_sink, .FrameReady {
+                                        seq
+                                        width: dw
+                                        height: dh
+                                        payload_bytes: au_len
+                                        format: fmt
+                                        data: move buf
+                                    })
+                                    continue
+                                }
+                            }
+                        }
+
+                        push_event(ev_sink, .FrameSent {
+                            seq
+                            width: splitter.width
+                            height: splitter.height
+                            payload_bytes: au_len
+                        })
+                    }
                 }
             }
         }
@@ -331,13 +542,14 @@ priv fn run_share_session(
     server_addr: str,
     quality: u8,
     target_fps: u8,
+    codec_mode: CodecMode,
     target: CaptureTarget,
     disp: DisplayEnv,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
 
     let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
@@ -385,8 +597,12 @@ priv fn run_share_session(
     push_event(ev_sink, .ShareStarted { code: code.clone() })
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
-    // Primary direct GPU H.264 streaming pipeline (zero ffmpeg, zero libavcodec when preview OFF!).
-    let streamed = h264_share_loop(fd, mut reader, mut tx, quality, target_fps, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+    let streamed: bool = if std.os.target() is .Windows {
+        win_tile_share_loop(fd, mut reader, mut tx, quality, target_fps, target, ev_sink, recycle_ch, preview_flag, stop_flag)
+    } else {
+        linux_stream_share_loop(fd, mut reader, mut tx, quality, target_fps, codec_mode, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+    }
+
     if streamed {
         if stop_flag.with({ a => a.load(.Acquire) }) {
             tx.clear()
@@ -397,18 +613,16 @@ priv fn run_share_session(
         return
     }
 
-    // Fallback one-shot JPEG capture loop (grim on Wayland / ffmpeg on X11).
+    // Linux fallback one-shot capture loop (grim on Wayland / ffmpeg on X11)
     let seq: u64 = 0
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
             break
         }
-
         if poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag) is .Some(err_msg) {
             push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
             return
         }
-
         let cap_res = try capture_screen_jpeg(quality, target, disp)
         let jpeg = match move cap_res {
             .Ok(bytes) => bytes
@@ -417,11 +631,9 @@ priv fn run_share_session(
                 return
             }
         }
-
         if stop_flag.with({ a => a.load(.Acquire) }) {
             break
         }
-
         seq += 1
         let want_preview = preview_flag.with({ a => a.load(.Acquire) })
         if !send_fallback_jpeg(fd, seq, jpeg, want_preview, mut tx, ev_sink, recycle_ch, stop_flag) {
@@ -500,7 +712,6 @@ priv fn run_watch_session(
 
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
-    // Register socket with OS epoll/kqueue for zero-polling <10us wakeups!
     let poller_res = try std.sys.Poll.open()
     let has_poller = false
     let poller_box: Vec<std.sys.Poller> = []
@@ -517,6 +728,7 @@ priv fn run_watch_session(
     }
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(4)
 
+    let tile_dec = protocol.TileDecoder.new()
     let h264_dec = H264Decoder.empty()
     defer h264_dec.close()
     let h264_got_key = false
@@ -527,13 +739,19 @@ priv fn run_watch_session(
             return
         }
 
+        let tile_batch = Vec.new<(u64, u32, u32, u8, Vec<u8>)>()
         let h264_batch = Vec.new<(u64, u8, Vec<u8>)>()
         let latest_jpeg: Option<(u64, u32, u32, u8, Vec<u8>)> = .None
         loop {
             let msg_opt: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
             match move msg_opt {
                 .Some(.Some(.Frame { seq, width, height, codec, data })) => {
-                    if codec == protocol.CODEC_H264_KEY {
+                    if codec == protocol.CODEC_TILE_KEY {
+                        tile_batch.clear()
+                        tile_batch.push((seq, width, height, codec, move data))
+                    } else if codec == protocol.CODEC_TILE_DELTA {
+                        tile_batch.push((seq, width, height, codec, move data))
+                    } else if codec == protocol.CODEC_H264_KEY {
                         h264_batch.clear()
                         h264_batch.push((seq, codec, move data))
                     } else if codec == protocol.CODEC_H264_DELTA {
@@ -568,8 +786,37 @@ priv fn run_watch_session(
         }
 
         let handled_any = false
-        if !h264_batch.is_empty() {
+        if !tile_batch.is_empty() {
             handled_any = true
+            let last_ok: Option<(u64, u32, u32, u64)> = .None
+            for item in tile_batch {
+                let (seq, w, h, _, pkt_bytes) = item
+                let plen = pkt_bytes.len()
+                if tile_dec.decode_packet(w, h, pkt_bytes) {
+                    last_ok = .Some((seq, tile_dec.width, tile_dec.height, plen))
+                }
+            }
+            if last_ok is .Some((seq, dw, dh, plen)) {
+                let frame_buf = take_frame_buf(recycle_ch, dw.to_u64() * dh.to_u64() * 4)
+                tile_dec.copy_canvas_to(mut frame_buf)
+                push_event(ev_sink, .FrameReady {
+                    seq
+                    width: dw
+                    height: dh
+                    payload_bytes: plen
+                    format: .Bgra
+                    data: move frame_buf
+                })
+            }
+        } else if !h264_batch.is_empty() {
+            handled_any = true
+            if !platform_supports_h264() {
+                push_event(ev_sink, .SessionEnded {
+                    message: "host esta em modo H.264 Linux; peca para selecionar codec BLOOD LZ4"
+                    is_error: true
+                })
+                return
+            }
             if !h264_dec.is_open() {
                 if H264Decoder.open() is .Some(opened) {
                     h264_dec = opened
@@ -651,7 +898,7 @@ pub fn run_worker(
     recycle_ch: std.sync.Channel<Vec<u8>>,
     move preview_flag: Shared<Atomic<bool>>,
     move stop_flag: Shared<Atomic<bool>>
-) needs { Av, MemCpy, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Sink.release(move ev_sink)
     defer Shared.release_atomic(move preview_flag)
     defer Shared.release_atomic(move stop_flag)
@@ -664,9 +911,9 @@ pub fn run_worker(
         }
         match move cmd {
             .Shutdown => break
-            .StartShare { server_addr, quality, target_fps, target, disp } => {
+            .StartShare { server_addr, quality, target_fps, codec_mode, target, disp } => {
                 stop_flag.with({ a => a.store(false, .Release) })
-                run_share_session(server_addr, quality, target_fps, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+                run_share_session(server_addr, quality, target_fps, codec_mode, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
             }
             .StartWatch { server_addr, code } => {
                 stop_flag.with({ a => a.store(false, .Release) })

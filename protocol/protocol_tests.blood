@@ -102,3 +102,78 @@ test "parse_server_addr handles host and default port" {
     let b = parse_server_addr("127.0.0.1:9000")?
     assert b.port() == 9000
 }
+
+test "TileEncoder and TileDecoder round-trip keyframe, partial delta, static skip and resize" {
+    let enc = TileEncoder.new()
+    let dec = TileDecoder.new()
+
+    // Frame 1: 160x100 solid dark BGRA (3x2 = 6 tiles of 64x64 / edge tiles)
+    let w: u32 = 160
+    let h: u32 = 100
+    let frame1 = Vec.filled<u8>((w * h * 4).to_u64(), 20)
+    let pkt1 = std.bytes.Bytes.new()
+    let r1 = enc.encode_bgra_into(w, h, frame1, false, mut pkt1)
+    assert r1 is .Encoded { is_key: true, dirty_tiles: 6, total_tiles: 6 }
+    // Solid screen compresses massively with LZ4 (< 600 bytes vs 64 KB raw!).
+    assert pkt1.len() < 1000
+
+    assert dec.decode_packet(w, h, pkt1)
+    assert dec.width == w && dec.height == h
+    assert std.bytes.eq(dec.canvas, frame1)
+
+    // Frame 2: identical frame -> Unchanged (0 bytes transmitted!)
+    let pkt2 = std.bytes.Bytes.new()
+    let r2 = enc.encode_bgra_into(w, h, frame1, false, mut pkt2)
+    assert r2 is .Unchanged
+    assert pkt2.is_empty()
+
+    // Frame 3: mutate only 1 pixel inside tile (1, 0) at x=70, y=10 -> only 1 dirty tile!
+    let frame3 = frame1.clone()
+    let pix_off: u64 = (10 * 160 + 70) * 4
+    frame3[pix_off] = 250
+    frame3[pix_off + 1] = 100
+    frame3[pix_off + 2] = 55
+    frame3[pix_off + 3] = 255
+
+    let pkt3 = std.bytes.Bytes.new()
+    let r3 = enc.encode_bgra_into(w, h, frame3, false, mut pkt3)
+    assert r3 is .Encoded { is_key: false, dirty_tiles: 1, total_tiles: 6 }
+    assert dec.decode_packet(w, h, pkt3)
+    assert std.bytes.eq(dec.canvas, frame3)
+
+    // Frame 4: resize to 128x64 -> automatically forces keyframe and resizes decoder canvas.
+    let frame4 = Vec.filled<u8>(128 * 64 * 4, 88)
+    let pkt4 = std.bytes.Bytes.new()
+    let r4 = enc.encode_bgra_into(128, 64, frame4, false, mut pkt4)
+    assert r4 is .Encoded { is_key: true, dirty_tiles: 2, total_tiles: 2 }
+    assert dec.decode_packet(128, 64, pkt4)
+    assert dec.width == 128 && dec.height == 64
+    assert std.bytes.eq(dec.canvas, frame4)
+}
+
+test "TileDecoder rejects truncated or corrupt packets safely" {
+    let dec = TileDecoder.new()
+    assert !dec.decode_packet(64, 64, b"")
+    assert !dec.decode_packet(64, 64, b"\x00\x00\x01\x00\xff\xff\xff")
+    assert !dec.decode_packet(0, 64, b"\x00\x00\x00\x10\x00")
+}
+
+test "color conversion rgba/nv12/yuv420 to BGRA and resolution fitting" {
+    let rgba: Vec<u8> = b"\xdd\x38\x4a\xff"
+    let bgra = Vec.new<u8>()
+    rgba_to_bgra(rgba, mut bgra)
+    assert bgra.len() == 4
+    assert bgra[0] == 0x4a && bgra[1] == 0x38 && bgra[2] == 0xdd && bgra[3] == 0xff
+
+    // Pure neutral gray in NV12 (Y=128, U=128, V=128) -> BGRA ~= (128, 128, 128, 255)
+    let nv12 = Vec.filled<u8>(4 * 4 + 4 * 2, 128)
+    let out_nv = Vec.new<u8>()
+    nv12_to_bgra(4, 4, nv12, mut out_nv)
+    assert out_nv.len() == 4 * 4 * 4
+    assert out_nv[0] == 128 && out_nv[1] == 128 && out_nv[2] == 128 && out_nv[3] == 255
+
+    let (fw, fh) = fit_target_resolution(2560, 1440, 1280)
+    assert fw == 1280 && fh == 720
+    let (nw, nh) = fit_target_resolution(2560, 1440, 0)
+    assert nw == 2560 && nh == 1440
+}

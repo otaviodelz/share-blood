@@ -3,7 +3,7 @@ namespace protocol
 pub const MAGIC_0: u8 = 'S'
 pub const MAGIC_1: u8 = 'B'
 pub const HEADER_LEN: u64 = 8
-pub const MAX_PAYLOAD_LEN: u64 = 16_777_216
+pub const MAX_PAYLOAD_LEN: u64 = 33_554_432
 pub const FRAME_META_LEN: u64 = 17
 
 pub const TAG_HELLO_HOST: u8 = 1
@@ -22,6 +22,8 @@ pub const CODEC_PNG: u8 = 2
 pub const CODEC_RGBA: u8 = 3
 pub const CODEC_H264_KEY: u8 = 4
 pub const CODEC_H264_DELTA: u8 = 5
+pub const CODEC_TILE_KEY: u8 = 6
+pub const CODEC_TILE_DELTA: u8 = 7
 
 pub const ERR_ROOM_NOT_FOUND: u8 = 1
 pub const ERR_INVALID_CODE: u8 = 2

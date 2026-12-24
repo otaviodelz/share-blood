@@ -1,0 +1,1157 @@
+namespace app
+
+// 100% Pure-Blood Windows Native Win32 Backend (user32.dll + gdi32.dll + kernel32.dll).
+// Zero third-party DLLs, zero ffmpeg, zero C files, zero C callbacks!
+
+priv const WS_OVERLAPPEDWINDOW: u32 = 0x00cf0000
+priv const WS_VISIBLE: u32 = 0x10000000
+priv const WS_POPUP: u32 = 0x80000000
+priv const CW_USEDEFAULT: i32 = -2147483648
+priv const CS_HREDRAW: u32 = 0x0002
+priv const CS_VREDRAW: u32 = 0x0001
+priv const CS_OWNDC: u32 = 0x0020
+priv const SW_SHOW: i32 = 5
+priv const PM_REMOVE: u32 = 0x0001
+priv const IDC_ARROW: u64 = 32512
+priv const GWL_STYLE: i32 = -16
+priv const SWP_NOOWNERZORDER: u32 = 0x0200
+priv const SWP_FRAMECHANGED: u32 = 0x0020
+priv const MONITOR_DEFAULTTONEAREST: u32 = 2
+
+priv const WM_DESTROY: u32 = 0x0002
+priv const WM_CLOSE: u32 = 0x0010
+priv const WM_QUIT: u32 = 0x0012
+priv const WM_KEYDOWN: u32 = 0x0100
+priv const WM_CHAR: u32 = 0x0102
+priv const WM_MOUSEMOVE: u32 = 0x0200
+priv const WM_LBUTTONDOWN: u32 = 0x0201
+priv const WM_MOUSEWHEEL: u32 = 0x020a
+
+priv const VK_BACK: u64 = 0x08
+priv const VK_TAB: u64 = 0x09
+priv const VK_RETURN: u64 = 0x0d
+priv const VK_CONTROL: i32 = 0x11
+priv const VK_ESCAPE: u64 = 0x1b
+priv const VK_C: u64 = 0x43
+priv const VK_V: u64 = 0x56
+priv const VK_F11: u64 = 0x7a
+
+priv const SRCCOPY: u32 = 0x00cc0020
+priv const CAPTUREBLT: u32 = 0x40000000
+priv const DIB_RGB_COLORS: u32 = 0
+priv const BI_RGB: u32 = 0
+priv const HALFTONE: i32 = 4
+priv const TRANSPARENT: i32 = 1
+priv const PS_SOLID: i32 = 0
+priv const FW_NORMAL: i32 = 400
+priv const FW_BOLD: i32 = 700
+priv const DEFAULT_CHARSET: u32 = 1
+priv const OUT_DEFAULT_PRECIS: u32 = 0
+priv const CLIP_DEFAULT_PRECIS: u32 = 0
+priv const CLEARTYPE_QUALITY: u32 = 5
+priv const FIXED_PITCH_MODERN: u32 = 0x31
+
+priv const SM_CXSCREEN: i32 = 0
+priv const SM_CYSCREEN: i32 = 1
+priv const GW_HWNDNEXT: u32 = 2
+priv const PW_RENDERFULLCONTENT: u32 = 0x00000002
+priv const CURSOR_SHOWING: u32 = 0x00000001
+priv const DI_NORMAL: u32 = 0x0003
+
+priv const CF_UNICODETEXT: u32 = 13
+priv const GMEM_MOVEABLE: u32 = 0x0002
+
+@repr(C)
+@derive(Copy)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinSize {
+    pub cx: i32
+    pub cy: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinMsg {
+    pub hwnd: u64
+    pub message: u32
+    pub pad0: u32
+    pub wparam: u64
+    pub lparam: u64
+    pub time: u32
+    pub pt_x: i32
+    pub pt_y: i32
+    pub lprivate: u32
+    pub pad1: u32
+}
+
+@repr(C)
+pub struct WinWndClassExW {
+    pub cb_size: u32
+    pub style: u32
+    pub lpfn_wnd_proc: u64
+    pub cb_cls_extra: i32
+    pub cb_wnd_extra: i32
+    pub h_instance: u64
+    pub h_icon: u64
+    pub h_cursor: u64
+    pub hbr_background: u64
+    pub lpsz_menu_name: u64
+    pub lpsz_class_name: u64
+    pub h_icon_sm: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinBitmapInfoHeader {
+    pub bi_size: u32
+    pub bi_width: i32
+    pub bi_height: i32
+    pub bi_planes: u16
+    pub bi_bit_count: u16
+    pub bi_compression: u32
+    pub bi_size_image: u32
+    pub bi_x_pels_per_meter: i32
+    pub bi_y_pels_per_meter: i32
+    pub bi_clr_used: u32
+    pub bi_clr_important: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinMonitorInfo {
+    pub cb_size: u32
+    pub rc_monitor: WinRect
+    pub rc_work: WinRect
+    pub dw_flags: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinCursorInfo {
+    pub cb_size: u32
+    pub flags: u32
+    pub h_cursor: u64
+    pub pt_x: i32
+    pub pt_y: i32
+}
+
+@target(os: "windows")
+pub shareable extern service WinUser {
+    fn register_class_ex_w(wc: WinWndClassExW) -> u16 = "RegisterClassExW"
+    fn create_window_ex_w(
+        ex_style: u32,
+        @ptr class_name: [u16],
+        @ptr window_name: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        inst: u64,
+        param: u64
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
+    fn set_window_text_w(hwnd: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn get_client_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetClientRect"
+    fn get_window_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect"
+    fn get_window_long_ptr_w(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_window_long_ptr_w(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrW"
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn get_monitor_info_w(hmon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn get_top_window(hwnd: u64) -> u64 = "GetTopWindow"
+    fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW"
+    fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW"
+    fn get_class_name_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetClassNameW"
+    fn peek_message_w(mut msg: WinMsg, hwnd: u64, min_f: u32, max_f: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn translate_message(msg: WinMsg) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(msg: WinMsg) -> u64 = "DispatchMessageW"
+    fn load_cursor_w(inst: u64, name: u64) -> u64 = "LoadCursorW"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn get_window_dc(hwnd: u64) -> u64 = "GetWindowDC"
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+    fn get_system_metrics(idx: i32) -> i32 = "GetSystemMetrics"
+    fn print_window(hwnd: u64, hdc: u64, flags: u32) -> i32 = "PrintWindow"
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(fmt: u32, hmem: u64) -> u64 = "SetClipboardData"
+    fn get_key_state(vkey: i32) -> i16 = "GetKeyState"
+    fn get_cursor_info(mut ci: WinCursorInfo) -> i32 = "GetCursorInfo"
+    fn draw_icon_ex(hdc: u64, x: i32, y: i32, hicon: u64, cx: i32, cy: i32, step: u32, hbr: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn fill_rect(hdc: u64, rect: WinRect, hbr: u64) -> i32 = "FillRect"
+    fn frame_rect(hdc: u64, rect: WinRect, hbr: u64) -> i32 = "FrameRect"
+}
+
+@target(os: "windows")
+pub shareable extern service WinGdi {
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 = "CreateCompatibleBitmap"
+    fn select_object(hdc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn bit_blt(dst: u64, x: i32, y: i32, cx: i32, cy: i32, src: u64, x1: i32, y1: i32, rop: u32) -> i32 = "BitBlt"
+    fn stretch_di_bits(
+        hdc: u64,
+        x_dest: i32,
+        y_dest: i32,
+        dest_w: i32,
+        dest_h: i32,
+        x_src: i32,
+        y_src: i32,
+        src_w: i32,
+        src_h: i32,
+        @ptr bits: [u8],
+        bmi: WinBitmapInfoHeader,
+        usage: u32,
+        rop: u32
+    ) -> i32 = "StretchDIBits"
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        lines: u32,
+        @ptr mut bits: [u8],
+        mut bmi: WinBitmapInfoHeader,
+        usage: u32
+    ) -> i32 = "GetDIBits"
+    fn set_stretch_blt_mode(hdc: u64, mode: i32) -> i32 = "SetStretchBltMode"
+    fn create_solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn create_pen(style: i32, width: i32, color: u32) -> u64 = "CreatePen"
+    fn move_to_ex(hdc: u64, x: i32, y: i32, old_pt: u64) -> i32 = "MoveToEx"
+    fn line_to(hdc: u64, x: i32, y: i32) -> i32 = "LineTo"
+    fn create_font_w(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch_fam: u32,
+        @ptr face_name: [u16]
+    ) -> u64 = "CreateFontW"
+    fn set_bk_mode(hdc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn set_text_color(hdc: u64, color: u32) -> u32 = "SetTextColor"
+    fn text_out_w(hdc: u64, x: i32, y: i32, @ptr text: [u16], len: i32) -> i32 = "TextOutW"
+    fn get_text_extent_point32_w(hdc: u64, @ptr text: [u16], len: i32, mut sz: WinSize) -> i32 = "GetTextExtentPoint32W"
+}
+
+@target(os: "windows")
+pub shareable extern service WinKernel {
+    fn get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW"
+    fn get_module_handle_a(name: std.ffi.CStr) -> u64 = "GetModuleHandleA"
+    fn get_proc_address(hmod: u64, proc_name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn sleep(ms: u32) = "Sleep"
+    fn global_alloc(flags: u32, bytes: std.ffi.CSize) -> u64 = "GlobalAlloc"
+    fn global_lock(hmem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock"
+    fn global_free(hmem: u64) -> u64 = "GlobalFree"
+    fn lstrcpyn_w_from_raw(@ptr mut dst: [u16], src: u64, max_chars: i32) -> u64 = "lstrcpynW"
+    fn lstrcpyn_w_to_raw(dst: u64, @ptr src: [u16], max_chars: i32) -> u64 = "lstrcpynW"
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood UTF-8 <-> UTF-16 helpers (tested on Linux & used on Windows!)
+// ---------------------------------------------------------------------------
+
+/// Encodes a Blood UTF-8 string into a NUL-terminated UTF-16LE `Vec<u16>` for Win32 `W` APIs.
+pub fn utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1)
+    for ch in s.chars() {
+        if ch <= 0xffff {
+            out.push(ch.to_u16())
+        } else {
+            let v = ch - 0x10000
+            let hi = (0xd800 + (v >> 10)).to_u16()
+            let lo = (0xdc00 + (v & 0x3ff)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// Decodes a UTF-16LE buffer (stopping at first NUL or `len`) into a Blood UTF-8 `str`.
+pub fn utf16_to_utf8(buf: [u16], max_units: u64) -> str {
+    let limit: u64 = if max_units < buf.len() { max_units } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0
+    while i < limit {
+        let u = buf[i].to_u32()
+        if u == 0 {
+            break
+        }
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < limit {
+            let lo = buf[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                let _ = out.push_scalar(cp)
+                i += 2
+                continue
+            }
+        }
+        let _ = out.push_scalar(u)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Packs `Rgba` into Win32 `COLORREF` (`0x00BBGGRR`).
+pub fn win_colorref(c: Rgba) -> u32 {
+    c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16)
+}
+
+priv fn make_topdown_bmi(w: i32, h: i32) -> WinBitmapInfoHeader {
+    WinBitmapInfoHeader {
+        bi_size: 40
+        bi_width: w
+        bi_height: 0 - h
+        bi_planes: 1
+        bi_bit_count: 32
+        bi_compression: BI_RGB
+        bi_size_image: 0
+        bi_x_pels_per_meter: 0
+        bi_y_pels_per_meter: 0
+        bi_clr_used: 0
+        bi_clr_important: 0
+    }
+}
+
+priv fn zero_win_msg() -> WinMsg {
+    WinMsg { hwnd: 0, message: 0, pad0: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0, lprivate: 0, pad1: 0 }
+}
+
+priv fn zero_win_rect() -> WinRect {
+    WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+/// Native Win32 double-buffered GDI window + ClearType Consolas fonts + BGRA video surface.
+pub struct WinWindow {
+    pub hwnd: u64 = 0
+    mem_dc: u64 = 0
+    mem_bmp: u64 = 0
+    old_bmp: u64 = 0
+    buf_w: i32 = 0
+    buf_h: i32 = 0
+    font_sm: u64 = 0
+    font_md: u64 = 0
+    font_md_bold: u64 = 0
+    font_lg: u64 = 0
+    font_disp: u64 = 0
+    droplet_bgra: Vec<u8>
+    glow_bgra: Vec<u8>
+    video_bgra: Vec<u8>
+    video_w: u32 = 0
+    video_h: u32 = 0
+    saved_style: u64 = 0
+    saved_rect: WinRect
+    is_fullscreen: bool = false
+    closed: bool = false
+}
+
+pub fn WinWindow.empty() -> WinWindow {
+    WinWindow {
+        droplet_bgra: []
+        glow_bgra: []
+        video_bgra: []
+        saved_rect: zero_win_rect()
+    }
+}
+
+priv fn win_create_font(px: i32, bold: bool) -> u64 needs { WinGdi } {
+    let face = utf8_to_utf16_nul("Consolas")
+    let weight = if bold { FW_BOLD } else { FW_NORMAL }
+    WinGdi.create_font_w(
+        0 - px,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        FIXED_PITCH_MODERN,
+        face
+    )
+}
+
+pub fn WinWindow.open(title: str, w: i32, h: i32) -> Option<WinWindow> needs { WinUser, WinGdi, WinKernel, std.sys.Stdio } {
+    let hinst = WinKernel.get_module_handle_w(0)
+    let user32: u64 = provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str("user32.dll")
+        match cs {
+            .Ok(c) => WinKernel.get_module_handle_a(c)
+            .Err(_) => 0
+        }
+    }
+    let def_proc: u64 = if user32 != 0 {
+        provide { std.mem.Arena } {
+            let cs = try std.ffi.CStr.from_str("DefWindowProcW")
+            match cs {
+                .Ok(c) => WinKernel.get_proc_address(user32, c)
+                .Err(_) => 0
+            }
+        }
+    } else {
+        0
+    }
+
+    let cls_w = utf8_to_utf16_nul("STATIC")
+    let title_w = utf8_to_utf16_nul(title)
+    let custom_cls = utf8_to_utf16_nul("ShareBloodWin32Class")
+    let registered_custom = false
+    if def_proc != 0 {
+        // Allocate a fixed UTF-16 class name buffer so RegisterClassExW receives a stable pointer (zero std.Unsafe!).
+        let cls_bytes = custom_cls.len() * 2
+        let cls_ptr = WinKernel.global_alloc(0, std.ffi.CSize.from_u64(cls_bytes))
+        if cls_ptr != 0 {
+            let _ = WinKernel.lstrcpyn_w_to_raw(cls_ptr, custom_cls, custom_cls.len().to_i32())
+            let wc = WinWndClassExW {
+                cb_size: 80
+                style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC
+                lpfn_wnd_proc: def_proc
+                cb_cls_extra: 0
+                cb_wnd_extra: 0
+                h_instance: hinst
+                h_icon: 0
+                h_cursor: WinUser.load_cursor_w(0, IDC_ARROW)
+                hbr_background: 0
+                lpsz_menu_name: 0
+                lpsz_class_name: cls_ptr
+                h_icon_sm: 0
+            }
+            if WinUser.register_class_ex_w(wc) != 0 {
+                registered_custom = true
+            }
+        }
+    }
+
+    let hwnd: u64 = if registered_custom {
+        WinUser.create_window_ex_w(
+            0,
+            custom_cls,
+            title_w,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w,
+            h,
+            0,
+            0,
+            hinst,
+            0
+        )
+    } else {
+        WinUser.create_window_ex_w(
+            0,
+            cls_w,
+            title_w,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w,
+            h,
+            0,
+            0,
+            hinst,
+            0
+        )
+    }
+
+    if hwnd == 0 {
+        std.sys.Stdio.eprintln("Falha ao criar janela Win32 nativa")
+        return .None
+    }
+    let _ = WinUser.show_window(hwnd, SW_SHOW)
+    let _ = WinUser.update_window(hwnd)
+
+    let saved_rect = zero_win_rect()
+    let _ = WinUser.get_window_rect(hwnd, mut saved_rect)
+    let saved_style = WinUser.get_window_long_ptr_w(hwnd, GWL_STYLE)
+
+    let droplet_bgra = build_droplet_pixels(
+        true,
+        Rgba { r: 218, g: 56, b: 74 },
+        Rgba { r: 10, g: 10, b: 12 }
+    )
+    let glow_bgra = build_glow_pixels(true)
+
+    .Some(WinWindow {
+        hwnd
+        mem_dc: 0
+        mem_bmp: 0
+        old_bmp: 0
+        buf_w: 0
+        buf_h: 0
+        font_sm: win_create_font(13, false)
+        font_md: win_create_font(15, false)
+        font_md_bold: win_create_font(15, true)
+        font_lg: win_create_font(23, true)
+        font_disp: win_create_font(40, true)
+        droplet_bgra
+        glow_bgra
+        video_bgra: []
+        video_w: 0
+        video_h: 0
+        saved_style
+        saved_rect
+        is_fullscreen: false
+        closed: false
+    })
+}
+
+priv fn WinWindow.release_backbuffer(mut ww: WinWindow) needs { WinGdi } {
+    if ww.mem_dc != 0 {
+        if ww.old_bmp != 0 {
+            let _ = WinGdi.select_object(ww.mem_dc, ww.old_bmp)
+            ww.old_bmp = 0
+        }
+        if ww.mem_bmp != 0 {
+            let _ = WinGdi.delete_object(ww.mem_bmp)
+            ww.mem_bmp = 0
+        }
+        let _ = WinGdi.delete_dc(ww.mem_dc)
+        ww.mem_dc = 0
+    }
+    ww.buf_w = 0
+    ww.buf_h = 0
+}
+
+pub fn WinWindow.close(mut ww: WinWindow) needs { WinUser, WinGdi } {
+    ww.release_backbuffer()
+    if ww.font_sm != 0 { let _ = WinGdi.delete_object(ww.font_sm); ww.font_sm = 0 }
+    if ww.font_md != 0 { let _ = WinGdi.delete_object(ww.font_md); ww.font_md = 0 }
+    if ww.font_md_bold != 0 { let _ = WinGdi.delete_object(ww.font_md_bold); ww.font_md_bold = 0 }
+    if ww.font_lg != 0 { let _ = WinGdi.delete_object(ww.font_lg); ww.font_lg = 0 }
+    if ww.font_disp != 0 { let _ = WinGdi.delete_object(ww.font_disp); ww.font_disp = 0 }
+    if ww.hwnd != 0 && WinUser.is_window(ww.hwnd) != 0 {
+        let _ = WinUser.destroy_window(ww.hwnd)
+    }
+    ww.hwnd = 0
+}
+
+pub fn WinWindow.size(ww: WinWindow) -> (f32, f32) needs { WinUser } {
+    if ww.hwnd == 0 {
+        return (1120.0, 740.0)
+    }
+    let rc = zero_win_rect()
+    if WinUser.get_client_rect(ww.hwnd, mut rc) != 0 {
+        let w = rc.right - rc.left
+        let h = rc.bottom - rc.top
+        if w > 0 && h > 0 {
+            return (w.to_f32(), h.to_f32())
+        }
+    }
+    (1120.0, 740.0)
+}
+
+pub fn WinWindow.set_title(ww: WinWindow, title: str) needs { WinUser } {
+    if ww.hwnd == 0 {
+        return
+    }
+    let w_title = utf8_to_utf16_nul(title)
+    let _ = WinUser.set_window_text_w(ww.hwnd, w_title)
+}
+
+pub fn WinWindow.set_fullscreen(mut ww: WinWindow, fs: bool) needs { WinUser } {
+    if ww.hwnd == 0 || ww.is_fullscreen == fs {
+        return
+    }
+    if fs {
+        ww.saved_style = WinUser.get_window_long_ptr_w(ww.hwnd, GWL_STYLE)
+        let _ = WinUser.get_window_rect(ww.hwnd, mut ww.saved_rect)
+        let hmon = WinUser.monitor_from_window(ww.hwnd, MONITOR_DEFAULTTONEAREST)
+        let mi = WinMonitorInfo {
+            cb_size: 40
+            rc_monitor: zero_win_rect()
+            rc_work: zero_win_rect()
+            dw_flags: 0
+        }
+        if WinUser.get_monitor_info_w(hmon, mut mi) != 0 {
+            let new_style = (ww.saved_style & (0xffffffffffffffff ^ WS_OVERLAPPEDWINDOW.to_u64())) | WS_POPUP.to_u64()
+            let _ = WinUser.set_window_long_ptr_w(ww.hwnd, GWL_STYLE, new_style)
+            let mx = mi.rc_monitor.left
+            let my = mi.rc_monitor.top
+            let mw = mi.rc_monitor.right - mi.rc_monitor.left
+            let mh = mi.rc_monitor.bottom - mi.rc_monitor.top
+            let _ = WinUser.set_window_pos(ww.hwnd, 0, mx, my, mw, mh, SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            ww.is_fullscreen = true
+        }
+    } else {
+        let _ = WinUser.set_window_long_ptr_w(ww.hwnd, GWL_STYLE, ww.saved_style)
+        let rx = ww.saved_rect.left
+        let ry = ww.saved_rect.top
+        let rw = ww.saved_rect.right - ww.saved_rect.left
+        let rh = ww.saved_rect.bottom - ww.saved_rect.top
+        let _ = WinUser.set_window_pos(ww.hwnd, 0, rx, ry, rw, rh, SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+        ww.is_fullscreen = false
+    }
+}
+
+priv fn lparam_low_i16(lp: u64) -> i32 {
+    let raw = (lp & 0xffff).to_u16()
+    raw.to_i16().to_i32()
+}
+
+priv fn lparam_high_i16(lp: u64) -> i32 {
+    let raw = ((lp >> 16) & 0xffff).to_u16()
+    raw.to_i16().to_i32()
+}
+
+pub fn WinWindow.poll_event(mut ww: WinWindow) -> Option<PlatformEvent> needs { WinUser } {
+    if ww.closed || ww.hwnd == 0 || WinUser.is_window(ww.hwnd) == 0 {
+        ww.closed = true
+        return .Some(.Quit)
+    }
+
+    let msg = zero_win_msg()
+    while WinUser.peek_message_w(mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+        let m = msg.message
+        if m == WM_QUIT || m == WM_CLOSE || m == WM_DESTROY {
+            ww.closed = true
+            return .Some(.Quit)
+        }
+        let _ = WinUser.translate_message(msg)
+        let _ = WinUser.dispatch_message_w(msg)
+
+        if m == WM_MOUSEMOVE {
+            let mx = lparam_low_i16(msg.lparam).to_f32()
+            let my = lparam_high_i16(msg.lparam).to_f32()
+            return .Some(.MouseMove { x: mx, y: my })
+        }
+        if m == WM_LBUTTONDOWN {
+            let bx = lparam_low_i16(msg.lparam).to_f32()
+            let by = lparam_high_i16(msg.lparam).to_f32()
+            return .Some(.MouseDownLeft { x: bx, y: by })
+        }
+        if m == WM_MOUSEWHEEL {
+            let delta = lparam_high_i16(msg.wparam)
+            let dy: f32 = if delta > 0 { 1.0 } else { -1.0 }
+            return .Some(.MouseWheel { dy })
+        }
+        if m == WM_CHAR {
+            let cp = msg.wparam.to_u32()
+            if cp >= 32 && cp != 127 {
+                let b = std.bytes.Bytes.with_capacity(4)
+                let _ = b.push_scalar(cp)
+                return .Some(.TextInput { text: b.into_str_lossy() })
+            }
+        }
+        if m == WM_KEYDOWN {
+            let vk = msg.wparam
+            let ctrl = WinUser.get_key_state(VK_CONTROL) < 0
+            if vk == VK_RETURN {
+                return .Some(.KeyDown { key: .Return })
+            }
+            if vk == VK_BACK {
+                return .Some(.KeyDown { key: .Backspace })
+            }
+            if vk == VK_ESCAPE {
+                return .Some(.KeyDown { key: .Escape })
+            }
+            if vk == VK_TAB {
+                return .Some(.KeyDown { key: .Tab })
+            }
+            if vk == VK_F11 {
+                return .Some(.KeyDown { key: .F11 })
+            }
+            if ctrl && vk == VK_C {
+                return .Some(.KeyDown { key: .Copy })
+            }
+            if ctrl && vk == VK_V {
+                return .Some(.KeyDown { key: .Paste })
+            }
+        }
+    }
+    .None
+}
+
+priv fn WinWindow.font_handle(ww: WinWindow, role: FontRole) -> u64 {
+    match role {
+        .MonoSm => ww.font_sm
+        .MonoMd => ww.font_md
+        .MonoMdBold => ww.font_md_bold
+        .MonoLg => ww.font_lg
+        .Display => ww.font_disp
+    }
+}
+
+priv fn WinWindow.ensure_backbuffer(mut ww: WinWindow, w: i32, h: i32) needs { WinUser, WinGdi } {
+    if w <= 0 || h <= 0 || ww.hwnd == 0 {
+        return
+    }
+    if ww.mem_dc != 0 && ww.buf_w == w && ww.buf_h == h {
+        return
+    }
+    ww.release_backbuffer()
+    let hdc = WinUser.get_dc(ww.hwnd)
+    if hdc == 0 {
+        return
+    }
+    let mdc = WinGdi.create_compatible_dc(hdc)
+    let bmp = WinGdi.create_compatible_bitmap(hdc, w, h)
+    let _ = WinUser.release_dc(ww.hwnd, hdc)
+    if mdc == 0 || bmp == 0 {
+        if bmp != 0 { let _ = WinGdi.delete_object(bmp) }
+        if mdc != 0 { let _ = WinGdi.delete_dc(mdc) }
+        return
+    }
+    let old = WinGdi.select_object(mdc, bmp)
+    let _ = WinGdi.set_bk_mode(mdc, TRANSPARENT)
+    ww.mem_dc = mdc
+    ww.mem_bmp = bmp
+    ww.old_bmp = old
+    ww.buf_w = w
+    ww.buf_h = h
+}
+
+pub fn WinWindow.begin_frame(mut ww: WinWindow, w: f32, h: f32, bg: Rgba, draw_glow: bool) needs { WinUser, WinGdi } {
+    let iw = w.to_i32()
+    let ih = h.to_i32()
+    ww.ensure_backbuffer(iw, ih)
+    if ww.mem_dc == 0 {
+        return
+    }
+    if draw_glow && !ww.glow_bgra.is_empty() {
+        let _ = WinGdi.set_stretch_blt_mode(ww.mem_dc, HALFTONE)
+        let bmi = make_topdown_bmi(256, 160)
+        let _ = WinGdi.stretch_di_bits(
+            ww.mem_dc,
+            0, 0, iw, ih,
+            0, 0, 256, 160,
+            ww.glow_bgra,
+            bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY
+        )
+    } else {
+        ww.fill_rect(Rect { x: 0.0, y: 0.0, w, h }, bg)
+    }
+}
+
+pub fn WinWindow.end_frame(ww: WinWindow) needs { WinUser, WinGdi } {
+    if ww.hwnd == 0 || ww.mem_dc == 0 || ww.buf_w <= 0 || ww.buf_h <= 0 {
+        return
+    }
+    let hdc = WinUser.get_dc(ww.hwnd)
+    if hdc == 0 {
+        return
+    }
+    let _ = WinGdi.bit_blt(hdc, 0, 0, ww.buf_w, ww.buf_h, ww.mem_dc, 0, 0, SRCCOPY)
+    let _ = WinUser.release_dc(ww.hwnd, hdc)
+}
+
+pub fn WinWindow.fill_rect(ww: WinWindow, r: Rect, c: Rgba) needs { WinUser, WinGdi } {
+    if ww.mem_dc == 0 {
+        return
+    }
+    let brush = WinGdi.create_solid_brush(win_colorref(c))
+    if brush == 0 {
+        return
+    }
+    let wr = WinRect {
+        left: r.x.to_i32()
+        top: r.y.to_i32()
+        right: (r.x + r.w).to_i32()
+        bottom: (r.y + r.h).to_i32()
+    }
+    let _ = WinUser.fill_rect(ww.mem_dc, wr, brush)
+    let _ = WinGdi.delete_object(brush)
+}
+
+pub fn WinWindow.stroke_rect(ww: WinWindow, r: Rect, c: Rgba) needs { WinUser, WinGdi } {
+    if ww.mem_dc == 0 {
+        return
+    }
+    let brush = WinGdi.create_solid_brush(win_colorref(c))
+    if brush == 0 {
+        return
+    }
+    let wr = WinRect {
+        left: r.x.to_i32()
+        top: r.y.to_i32()
+        right: (r.x + r.w).to_i32()
+        bottom: (r.y + r.h).to_i32()
+    }
+    let _ = WinUser.frame_rect(ww.mem_dc, wr, brush)
+    let _ = WinGdi.delete_object(brush)
+}
+
+pub fn WinWindow.draw_line(ww: WinWindow, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgba) needs { WinGdi } {
+    if ww.mem_dc == 0 {
+        return
+    }
+    let pen = WinGdi.create_pen(PS_SOLID, 1, win_colorref(c))
+    if pen == 0 {
+        return
+    }
+    let old = WinGdi.select_object(ww.mem_dc, pen)
+    let _ = WinGdi.move_to_ex(ww.mem_dc, x1.to_i32(), y1.to_i32(), 0)
+    let _ = WinGdi.line_to(ww.mem_dc, x2.to_i32(), y2.to_i32())
+    let _ = WinGdi.select_object(ww.mem_dc, old)
+    let _ = WinGdi.delete_object(pen)
+}
+
+pub fn WinWindow.draw_droplet(ww: WinWindow, x: f32, y: f32, w: f32, h: f32) needs { WinGdi } {
+    if ww.mem_dc == 0 || ww.droplet_bgra.is_empty() {
+        return
+    }
+    let _ = WinGdi.set_stretch_blt_mode(ww.mem_dc, HALFTONE)
+    let bmi = make_topdown_bmi(64, 80)
+    let _ = WinGdi.stretch_di_bits(
+        ww.mem_dc,
+        x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(),
+        0, 0, 64, 80,
+        ww.droplet_bgra,
+        bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY
+    )
+}
+
+pub fn WinWindow.measure_text(ww: WinWindow, role: FontRole, text: str) -> f32 needs { WinGdi } {
+    if text.is_empty() {
+        return 0.0
+    }
+    if ww.mem_dc == 0 {
+        return text.len().to_f32() * font_role_px(role) * 0.6
+    }
+    let hf = ww.font_handle(role)
+    let old = if hf != 0 { WinGdi.select_object(ww.mem_dc, hf) } else { 0 }
+    let w16 = utf8_to_utf16_nul(text)
+    let units = (w16.len() - 1).to_i32()
+    let sz = WinSize { cx: 0, cy: 0 }
+    let ok = WinGdi.get_text_extent_point32_w(ww.mem_dc, w16, units, mut sz)
+    if old != 0 {
+        let _ = WinGdi.select_object(ww.mem_dc, old)
+    }
+    if ok != 0 {
+        sz.cx.to_f32()
+    } else {
+        text.len().to_f32() * font_role_px(role) * 0.6
+    }
+}
+
+pub fn WinWindow.draw_text(ww: WinWindow, role: FontRole, x: f32, y: f32, text: str, c: Rgba) needs { WinGdi } {
+    if ww.mem_dc == 0 || text.is_empty() {
+        return
+    }
+    let hf = ww.font_handle(role)
+    let old = if hf != 0 { WinGdi.select_object(ww.mem_dc, hf) } else { 0 }
+    let _ = WinGdi.set_bk_mode(ww.mem_dc, TRANSPARENT)
+    let _ = WinGdi.set_text_color(ww.mem_dc, win_colorref(c))
+    let w16 = utf8_to_utf16_nul(text)
+    let units = (w16.len() - 1).to_i32()
+    let _ = WinGdi.text_out_w(ww.mem_dc, x.to_i32(), y.to_i32(), w16, units)
+    if old != 0 {
+        let _ = WinGdi.select_object(ww.mem_dc, old)
+    }
+}
+
+pub fn WinWindow.upload_video_frame(mut ww: WinWindow, width: u32, height: u32, format: FrameFormat, data: [u8]) -> bool {
+    if width == 0 || height == 0 {
+        return false
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    match format {
+        .Bgra => {
+            if data.len() < expected {
+                return false
+            }
+            if ww.video_bgra.len() != expected {
+                ww.video_bgra.clear()
+                ww.video_bgra.resize_u8(expected, 255)
+            }
+            ww.video_bgra.copy_from_slice(0, data, 0, expected)
+            ww.video_w = width
+            ww.video_h = height
+            true
+        }
+        .Rgba => {
+            if data.len() < expected {
+                return false
+            }
+            protocol.rgba_to_bgra(data[0..expected], mut ww.video_bgra)
+            ww.video_w = width
+            ww.video_h = height
+            true
+        }
+        .Nv12 => {
+            protocol.nv12_to_bgra(width, height, data, mut ww.video_bgra)
+            ww.video_w = width
+            ww.video_h = height
+            true
+        }
+        .Yuv420 => {
+            protocol.yuv420_to_bgra(width, height, data, mut ww.video_bgra)
+            ww.video_w = width
+            ww.video_h = height
+            true
+        }
+    }
+}
+
+pub fn WinWindow.draw_video_frame(ww: WinWindow, dst: Rect) needs { WinGdi } {
+    if ww.mem_dc == 0 || ww.video_w == 0 || ww.video_h == 0 || ww.video_bgra.is_empty() {
+        return
+    }
+    let _ = WinGdi.set_stretch_blt_mode(ww.mem_dc, HALFTONE)
+    let bmi = make_topdown_bmi(ww.video_w.to_i32(), ww.video_h.to_i32())
+    let _ = WinGdi.stretch_di_bits(
+        ww.mem_dc,
+        dst.x.to_i32(), dst.y.to_i32(), dst.w.to_i32(), dst.h.to_i32(),
+        0, 0, ww.video_w.to_i32(), ww.video_h.to_i32(),
+        ww.video_bgra,
+        bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY
+    )
+}
+
+pub fn WinWindow.clear_video_frame(mut ww: WinWindow) {
+    ww.video_w = 0
+    ww.video_h = 0
+}
+
+// ---------------------------------------------------------------------------
+// Native Win32 Clipboard, Window Discovery & Screen/Window Capture (zero DLLs)
+// ---------------------------------------------------------------------------
+
+pub fn win_clipboard_get(hwnd: u64) -> str needs { WinUser, WinKernel } {
+    if WinUser.open_clipboard(hwnd) == 0 {
+        return ""
+    }
+    let hdata = WinUser.get_clipboard_data(CF_UNICODETEXT)
+    let result = ""
+    if hdata != 0 {
+        let ptr = WinKernel.global_lock(hdata)
+        if ptr != 0 {
+            let buf: [u16; 256] = [0; 256]
+            let _ = WinKernel.lstrcpyn_w_from_raw(mut buf, ptr, 256)
+            result = utf16_to_utf8(buf, 256)
+            let _ = WinKernel.global_unlock(hdata)
+        }
+    }
+    let _ = WinUser.close_clipboard()
+    result
+}
+
+pub fn win_clipboard_set(hwnd: u64, text: str) -> bool needs { WinUser, WinKernel } {
+    if WinUser.open_clipboard(hwnd) == 0 {
+        return false
+    }
+    let _ = WinUser.empty_clipboard()
+    let w16 = utf8_to_utf16_nul(text)
+    let byte_len = w16.len() * 2
+    let hmem = WinKernel.global_alloc(GMEM_MOVEABLE, std.ffi.CSize.from_u64(byte_len))
+    if hmem == 0 {
+        let _ = WinUser.close_clipboard()
+        return false
+    }
+    let ptr = WinKernel.global_lock(hmem)
+    if ptr == 0 {
+        let _ = WinKernel.global_free(hmem)
+        let _ = WinUser.close_clipboard()
+        return false
+    }
+    let _ = WinKernel.lstrcpyn_w_to_raw(ptr, w16, w16.len().to_i32())
+    let _ = WinKernel.global_unlock(hmem)
+    let ok = WinUser.set_clipboard_data(CF_UNICODETEXT, hmem) != 0
+    if !ok {
+        let _ = WinKernel.global_free(hmem)
+    }
+    let _ = WinUser.close_clipboard()
+    ok
+}
+
+/// Lists all visible top-level desktop windows via Win32 Z-order (`GetTopWindow` + `GetWindow`) — zero C callback!
+pub fn win_list_windows() -> Vec<WindowEntry> needs { WinUser } {
+    let out = Vec.new<WindowEntry>()
+    let title_buf: [u16; 256] = [0; 256]
+    let cls_buf: [u16; 128] = [0; 128]
+
+    let cur = WinUser.get_top_window(0)
+    let guard: u64 = 0
+    while cur != 0 && guard < 1024 {
+        guard += 1
+        if WinUser.is_window_visible(cur) != 0 {
+            let tlen = WinUser.get_window_text_length_w(cur)
+            if tlen > 0 {
+                let got_t = WinUser.get_window_text_w(cur, mut title_buf, 256)
+                if got_t > 0 {
+                    let title = utf16_to_utf8(title_buf, got_t.to_u64())
+                    if !title.starts_with("ShareBlood") && title != "Program Manager" {
+                        let rc = zero_win_rect()
+                        if WinUser.get_window_rect(cur, mut rc) != 0 {
+                            let w = (rc.right - rc.left).to_i64()
+                            let h = (rc.bottom - rc.top).to_i64()
+                            if w >= 64 && h >= 48 {
+                                let got_c = WinUser.get_class_name_w(cur, mut cls_buf, 128)
+                                let cls = if got_c > 0 { utf16_to_utf8(cls_buf, got_c.to_u64()) } else { "" }
+                                out.push(WindowEntry {
+                                    address: "hwnd:$cur"
+                                    hwnd: cur
+                                    class_name: cls
+                                    title
+                                    x: rc.left.to_i64()
+                                    y: rc.top.to_i64()
+                                    w
+                                    h
+                                    workspace_id: 1
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = WinUser.get_window(cur, GW_HWNDNEXT)
+    }
+    out
+}
+
+/// Captures the primary Windows desktop or a specific HWND directly into `bgra_out` (BGRA32)
+/// using native Win32 GDI (`BitBlt` + `DrawIconEx` cursor / `PrintWindow(PW_RENDERFULLCONTENT)`).
+pub fn win_capture_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -> Option<(u32, u32)> needs { WinUser, WinGdi } {
+    let src_hwnd: u64 = 0
+    let cap_w: i32 = 0
+    let cap_h: i32 = 0
+    let origin_x: i32 = 0
+    let origin_y: i32 = 0
+    let is_window_capture = false
+
+    match target {
+        .Window { entry } => {
+            if entry.hwnd == 0 || WinUser.is_window(entry.hwnd) == 0 {
+                return .None
+            }
+            let rc = zero_win_rect()
+            if WinUser.get_window_rect(entry.hwnd, mut rc) == 0 {
+                return .None
+            }
+            cap_w = rc.right - rc.left
+            cap_h = rc.bottom - rc.top
+            origin_x = rc.left
+            origin_y = rc.top
+            src_hwnd = entry.hwnd
+            is_window_capture = true
+        }
+        _ => {
+            cap_w = WinUser.get_system_metrics(SM_CXSCREEN)
+            cap_h = WinUser.get_system_metrics(SM_CYSCREEN)
+        }
+    }
+
+    if cap_w <= 0 || cap_h <= 0 {
+        return .None
+    }
+
+    let screen_dc = WinUser.get_dc(0)
+    if screen_dc == 0 {
+        return .None
+    }
+    let mem_dc = WinGdi.create_compatible_dc(screen_dc)
+    if mem_dc == 0 {
+        let _ = WinUser.release_dc(0, screen_dc)
+        return .None
+    }
+    let hbm = WinGdi.create_compatible_bitmap(screen_dc, cap_w, cap_h)
+    if hbm == 0 {
+        let _ = WinGdi.delete_dc(mem_dc)
+        let _ = WinUser.release_dc(0, screen_dc)
+        return .None
+    }
+    let old_bm = WinGdi.select_object(mem_dc, hbm)
+
+    let captured_ok = false
+    if is_window_capture {
+        if WinUser.print_window(src_hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
+            captured_ok = true
+        } else {
+            let win_dc = WinUser.get_window_dc(src_hwnd)
+            if win_dc != 0 {
+                if WinGdi.bit_blt(mem_dc, 0, 0, cap_w, cap_h, win_dc, 0, 0, SRCCOPY) != 0 {
+                    captured_ok = true
+                }
+                let _ = WinUser.release_dc(src_hwnd, win_dc)
+            }
+        }
+    } else {
+        if WinGdi.bit_blt(mem_dc, 0, 0, cap_w, cap_h, screen_dc, 0, 0, SRCCOPY | CAPTUREBLT) != 0 {
+            captured_ok = true
+        }
+    }
+
+    if captured_ok {
+        // Composite mouse cursor onto the captured frame when inside the captured bounds.
+        let ci = WinCursorInfo { cb_size: 24, flags: 0, h_cursor: 0, pt_x: 0, pt_y: 0 }
+        if WinUser.get_cursor_info(mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && ci.h_cursor != 0 {
+            let cx = ci.pt_x - origin_x
+            let cy = ci.pt_y - origin_y
+            if cx >= 0 && cy >= 0 && cx < cap_w && cy < cap_h {
+                let _ = WinUser.draw_icon_ex(mem_dc, cx, cy, ci.h_cursor, 0, 0, 0, 0, DI_NORMAL)
+            }
+        }
+    }
+
+    let _ = WinGdi.select_object(mem_dc, old_bm)
+
+    let out_w = cap_w.to_u32()
+    let out_h = cap_h.to_u32()
+    let byte_len = out_w.to_u64() * out_h.to_u64() * 4
+    if captured_ok {
+        if bgra_out.len() != byte_len {
+            bgra_out.clear()
+            bgra_out.resize_u8(byte_len, 255)
+        }
+        let bmi = make_topdown_bmi(cap_w, cap_h)
+        let lines = WinGdi.get_di_bits(mem_dc, hbm, 0, out_h, mut bgra_out, mut bmi, DIB_RGB_COLORS)
+        if lines == 0 {
+            captured_ok = false
+        }
+    }
+
+    let _ = WinGdi.delete_object(hbm)
+    let _ = WinGdi.delete_dc(mem_dc)
+    let _ = WinUser.release_dc(0, screen_dc)
+
+    if captured_ok {
+        .Some((out_w, out_h))
+    } else {
+        .None
+    }
+}

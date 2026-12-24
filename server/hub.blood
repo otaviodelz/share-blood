@@ -225,12 +225,12 @@ pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8
     let next_seq = room.frame_seq
     let shared_pkt = Shared.new(move packet)
 
-    if codec == protocol.CODEC_H264_KEY {
+    if codec == protocol.CODEC_H264_KEY || codec == protocol.CODEC_TILE_KEY {
         drain_gop(mut room.gop)
         let old_single = std.mem.replace(mut room.single_packet, .None)
         release_opt_packet(move old_single)
         room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
-    } else if codec == protocol.CODEC_H264_DELTA {
+    } else if codec == protocol.CODEC_H264_DELTA || codec == protocol.CODEC_TILE_DELTA {
         if !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
             room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
         } else {

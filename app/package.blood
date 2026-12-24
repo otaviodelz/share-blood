@@ -7,12 +7,33 @@ Package {
         Dep { name: "image", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["SDL_*", "FT_*", "av_*", "avcodec_*"]
+        symbols: [
+            "SDL_*", "FT_*", "av_*", "avcodec_*",
+            "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "ShowWindow", "UpdateWindow",
+            "SetWindowTextW", "GetClientRect", "GetWindowRect", "SetWindowLongPtrW", "GetWindowLongPtrW",
+            "SetWindowPos", "GetMonitorInfoW", "MonitorFromWindow", "IsWindow", "IsWindowVisible",
+            "GetTopWindow", "GetWindow", "GetWindowTextW", "GetWindowTextLengthW", "GetClassNameW",
+            "PeekMessageW", "TranslateMessage", "DispatchMessageW", "LoadCursorW",
+            "GetDC", "GetWindowDC", "ReleaseDC", "GetSystemMetrics", "PrintWindow",
+            "OpenClipboard", "CloseClipboard", "EmptyClipboard", "GetClipboardData", "SetClipboardData",
+            "GetKeyState", "GetCursorInfo", "DrawIconEx", "GetDesktopWindow",
+            "FillRect", "FrameRect",
+            "CreateCompatibleDC", "DeleteDC", "CreateCompatibleBitmap", "CreateDIBSection",
+            "SelectObject", "DeleteObject", "BitBlt", "StretchDIBits", "GetDIBits",
+            "SetStretchBltMode", "CreateSolidBrush", "CreatePen",
+            "MoveToEx", "LineTo", "CreateFontW", "SetBkMode", "SetTextColor", "TextOutW",
+            "GetTextExtentPoint32W",
+            "GetModuleHandleW", "GetModuleHandleA", "GetProcAddress", "Sleep",
+            "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree", "lstrcpynW", "lstrlenW"
+        ]
         linux: Link {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
         }
         macos: Link {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
+        }
+        windows: Link {
+            libs: ["user32", "gdi32", "kernel32"]
         }
     } }
 }

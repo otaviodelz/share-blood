@@ -219,3 +219,15 @@ test "build_h264_stream_command runs gpu-screen-recorder directly with zero ffmp
     assert cmd.args.contains("h264")
     assert !cmd.args.contains("-s")
 }
+
+test "Windows UTF-16 encoding/decoding preserves Portuguese accents and ASCII" {
+    let src = "ShareBlood - Transmissão Nativa (Ação & Prévia)"
+    let w16 = utf8_to_utf16_nul(src)
+    assert w16[w16.len() - 1] == 0
+    let back = utf16_to_utf8(w16, w16.len())
+    assert back == src
+
+    // COLORREF packs 0x00BBGGRR
+    let cr = win_colorref(Rgba { r: 0xda, g: 0x38, b: 0x4a })
+    assert cr == 0x004a38da
+}

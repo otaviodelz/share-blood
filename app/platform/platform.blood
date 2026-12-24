@@ -1,0 +1,588 @@
+namespace app
+
+// Platform Abstraction Layer (PAL): unified OS-agnostic types, windowing,
+// rendering, input, clipboard, window discovery, and screen capture interface.
+// Dispatches at compile time via `std.os.target()` to `linux.blood` or `windows.blood`.
+
+pub const QUALITY_FAST: u8 = 0
+pub const QUALITY_BALANCED: u8 = 1
+pub const QUALITY_HIGH: u8 = 2
+pub const QUALITY_NATIVE: u8 = 3
+
+pub const FPS_30: u8 = 30
+pub const FPS_60: u8 = 60
+
+pub const MAX_CAPTURE_BYTES: u64 = 12_000_000
+
+@derive(Copy, Eq)
+pub enum FrameFormat {
+    Rgba
+    Bgra
+    Yuv420
+    Nv12
+}
+
+@derive(Copy, Eq)
+pub enum CodecMode {
+    BloodLz4
+    H264Gpu
+}
+
+@derive(Copy, Eq)
+pub enum FontRole {
+    MonoSm
+    MonoMd
+    MonoMdBold
+    MonoLg
+    Display
+}
+
+@derive(Copy, Eq)
+pub enum PlatformKey {
+    None
+    Return
+    Backspace
+    Escape
+    Tab
+    F11
+    Copy
+    Paste
+}
+
+pub enum PlatformEvent {
+    Quit
+    MouseMove { x: f32, y: f32 }
+    MouseDownLeft { x: f32, y: f32 }
+    MouseWheel { dy: f32 }
+    TextInput { text: str }
+    KeyDown { key: PlatformKey }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+/// Metadata for a single desktop window discovered on Linux (Hyprland) or Windows (Win32).
+@derive(Eq)
+pub struct WindowEntry {
+    pub address: str
+    pub hwnd: u64 = 0
+    pub class_name: str
+    pub title: str
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub workspace_id: i64
+}
+
+/// What source the host is sharing.
+@derive(Eq)
+pub enum CaptureTarget {
+    FullScreen
+    Window { entry: WindowEntry }
+    Portal
+}
+
+pub struct DisplayEnv {
+    pub wayland: Option<str>
+    pub x11: Option<str>
+}
+
+@derive(Show)
+pub struct CaptureError {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct CaptureProfile {
+    pub scale_str: str
+    pub jpeg_q_str: str
+    pub stream_size: str
+    pub stream_kbps_30: str
+    pub stream_kbps_60: str
+    pub ffmpeg_q: str
+    pub max_w: u32
+    pub label: str
+}
+
+/// Returns capture scale and quality settings for a quality preset.
+pub fn capture_profile(quality: u8) -> CaptureProfile {
+    if quality == QUALITY_FAST {
+        CaptureProfile {
+            scale_str: "0.4"
+            jpeg_q_str: "60"
+            stream_size: "960x540"
+            stream_kbps_30: "2500"
+            stream_kbps_60: "4500"
+            ffmpeg_q: "8"
+            max_w: 960
+            label: "Rapida"
+        }
+    } else if quality == QUALITY_HIGH {
+        CaptureProfile {
+            scale_str: "0.7"
+            jpeg_q_str: "82"
+            stream_size: "1600x900"
+            stream_kbps_30: "6000"
+            stream_kbps_60: "10000"
+            ffmpeg_q: "4"
+            max_w: 1600
+            label: "Alta"
+        }
+    } else if quality == QUALITY_NATIVE {
+        CaptureProfile {
+            scale_str: "1.0"
+            jpeg_q_str: "85"
+            stream_size: ""
+            stream_kbps_30: "12000"
+            stream_kbps_60: "16000"
+            ffmpeg_q: "4"
+            max_w: 0
+            label: "Nativa"
+        }
+    } else {
+        CaptureProfile {
+            scale_str: "0.5"
+            jpeg_q_str: "72"
+            stream_size: "1280x720"
+            stream_kbps_30: "4000"
+            stream_kbps_60: "7000"
+            ffmpeg_q: "6"
+            max_w: 1280
+            label: "Media"
+        }
+    }
+}
+
+/// Normalizes a requested target FPS to supported presets (30 or 60).
+pub fn normalize_target_fps(fps: u8) -> u8 {
+    if fps <= 30 { FPS_30 } else { FPS_60 }
+}
+
+/// Formats `WxH+X+Y` for `gpu-screen-recorder -w WxH+X+Y`.
+pub fn WindowEntry.region_spec(win: WindowEntry) -> str {
+    let rx: i64 = if win.x < 0 { 0 } else { win.x }
+    let ry: i64 = if win.y < 0 { 0 } else { win.y }
+    "${win.w}x${win.h}+$rx+$ry"
+}
+
+/// Formats `X,Y WxH` for `grim -g "X,Y WxH"`.
+pub fn WindowEntry.grim_geometry(win: WindowEntry) -> str {
+    let rx: i64 = if win.x < 0 { 0 } else { win.x }
+    let ry: i64 = if win.y < 0 { 0 } else { win.y }
+    "$rx,$ry ${win.w}x${win.h}"
+}
+
+/// Truncates a UTF-8 string safely to at most `max_chars` characters, appending "..." if trimmed.
+pub fn truncate_label(s: str, max_chars: u64) -> str {
+    if max_chars <= 3 {
+        return s.clone()
+    }
+    let count: u64 = 0
+    let cut_byte: u64 = s.len()
+    let byte_pos: u64 = 0
+    for c in s.chars() {
+        if count == max_chars - 3 {
+            cut_byte = byte_pos
+        }
+        count += 1
+        let step: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        byte_pos += step
+    }
+    if count <= max_chars {
+        return s.clone()
+    }
+    let prefix: view str = s[..cut_byte]
+    let out = prefix.to_owned()
+    out.push("...")
+    out
+}
+
+/// Short readable name for a window entry (class + title).
+pub fn WindowEntry.short_name(win: WindowEntry) -> str {
+    let base = if !win.title.is_empty() && !win.class_name.is_empty() {
+        "${win.class_name} - ${win.title}"
+    } else if !win.title.is_empty() {
+        win.title.clone()
+    } else if !win.class_name.is_empty() {
+        win.class_name.clone()
+    } else {
+        win.address.clone()
+    }
+    truncate_label(base, 44)
+}
+
+/// Computes a centered aspect-preserving destination rectangle inside a viewport box.
+pub fn fit_aspect(src_w: u32, src_h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32) -> Rect {
+    if src_w == 0 || src_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return Rect { x: dst_x, y: dst_y, w: dst_w, h: dst_h }
+    }
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let dw = dst_w.to_f64()
+    let dh = dst_h.to_f64()
+    let scale_x = dw / sw
+    let scale_y = dh / sh
+    let scale = if scale_x < scale_y { scale_x } else { scale_y }
+    let rw = (sw * scale).to_f32()
+    let rh = (sh * scale).to_f32()
+    let rx = dst_x + (dst_w - rw) * 0.5
+    let ry = dst_y + (dst_h - rh) * 0.5
+    Rect { x: rx, y: ry, w: rw, h: rh }
+}
+
+/// Point-in-rect hit test.
+pub fn rect_contains(r: Rect, px: f32, py: f32) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+/// Font nominal pixel height for a `FontRole`.
+pub fn font_role_px(role: FontRole) -> f32 {
+    match role {
+        .MonoSm => 12.0
+        .MonoMd => 14.0
+        .MonoMdBold => 14.0
+        .MonoLg => 22.0
+        .Display => 38.0
+    }
+}
+
+/// Whether this OS supports Linux GPU H.264 encode/decode.
+pub fn platform_supports_h264() -> bool {
+    !(std.os.target() is .Windows)
+}
+
+/// Whether this OS has a Wayland compositor portal picker.
+pub fn platform_supports_portal() -> bool {
+    !(std.os.target() is .Windows)
+}
+
+/// Default codec mode for the current OS (Blood LZ4 works identically across Windows and Linux!).
+pub fn platform_default_codec() -> CodecMode {
+    .BloodLz4
+}
+
+/// Human-readable OS platform label for telemetry.
+pub fn platform_os_tag() -> str {
+    if std.os.target() is .Windows {
+        "win32"
+    } else {
+        "linux"
+    }
+}
+
+/// Generates a procedural anti-aliased Blood droplet BGRA32 bitmap (64x80) tinted with `c`
+/// over background `bg` (used directly on Windows GDI and as white alpha mask on Linux SDL3).
+pub fn build_droplet_pixels(bgra_mode: bool, tint: Rgba, bg: Rgba) -> Vec<u8> {
+    let w: u64 = 64
+    let h: u64 = 80
+    let pixels = Vec.filled<u8>(w * h * 4, 0)
+    let cx: f64 = 32.0
+    let cy_circle: f64 = 50.0
+    let radius: f64 = 22.0
+    let tip_y: f64 = 8.0
+
+    for y in 0..h {
+        let fy = y.to_f64() + 0.5
+        for x in 0..w {
+            let fx = x.to_f64() + 0.5
+            let dx = fx - cx
+            let adx = if dx < 0.0 { -dx } else { dx }
+            let alpha: f64 = 0.0
+
+            if fy >= cy_circle {
+                let dy = fy - cy_circle
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                let edge = radius - dist
+                alpha = if edge >= 1.0 { 1.0 } else if edge <= 0.0 { 0.0 } else { edge }
+            } else if fy >= tip_y {
+                let t = (fy - tip_y) / (cy_circle - tip_y)
+                let half_w = radius * (0.28 * t + 1.44 * t * t - 0.72 * t * t * t)
+                let edge = half_w - adx
+                alpha = if edge >= 1.0 { 1.0 } else if edge <= 0.0 { 0.0 } else { edge }
+            }
+
+            let idx = (y * w + x) * 4
+            if bgra_mode {
+                let inv = 1.0 - alpha
+                let r = (tint.r.to_f64() * alpha + bg.r.to_f64() * inv).to_u8()
+                let g = (tint.g.to_f64() * alpha + bg.g.to_f64() * inv).to_u8()
+                let b = (tint.b.to_f64() * alpha + bg.b.to_f64() * inv).to_u8()
+                pixels[idx] = b
+                pixels[idx + 1] = g
+                pixels[idx + 2] = r
+                pixels[idx + 3] = 255
+            } else if alpha > 0.0 {
+                let a_u8 = (alpha * 255.0).to_u8()
+                pixels[idx] = 255
+                pixels[idx + 1] = 255
+                pixels[idx + 2] = 255
+                pixels[idx + 3] = a_u8
+            }
+        }
+    }
+    pixels
+}
+
+/// Generates a procedural radial crimson ambient glow bitmap (256x160).
+pub fn build_glow_pixels(bgra_mode: bool) -> Vec<u8> {
+    let w: u64 = 256
+    let h: u64 = 160
+    let pixels = Vec.filled<u8>(w * h * 4, 0)
+    let gx: f64 = 74.0
+    let gy: f64 = 34.0
+
+    for y in 0..h {
+        let fy = y.to_f64()
+        for x in 0..w {
+            let fx = x.to_f64()
+            let dx = (fx - gx) / 145.0
+            let dy = (fy - gy) / 96.0
+            let d2 = dx * dx + dy * dy
+            let glow = if d2 >= 1.0 { 0.0 } else {
+                let f = 1.0 - d2
+                f * f * f
+            }
+            let r = (10.0 + glow * 42.0).to_u8()
+            let g = (10.0 + glow * 7.0).to_u8()
+            let b = (12.0 + glow * 11.0).to_u8()
+            let idx = (y * w + x) * 4
+            if bgra_mode {
+                pixels[idx] = b
+                pixels[idx + 1] = g
+                pixels[idx + 2] = r
+                pixels[idx + 3] = 255
+            } else {
+                pixels[idx] = r
+                pixels[idx + 1] = g
+                pixels[idx + 2] = b
+                pixels[idx + 3] = 255
+            }
+        }
+    }
+    pixels
+}
+
+/// Unified OS-agnostic desktop window and 2D/video canvas.
+pub struct PlatformWindow {
+    linux: LinuxWindow
+    win: WinWindow
+}
+
+pub fn PlatformWindow.open(title: str, w: i32, h: i32) -> Option<PlatformWindow> needs { Ft, Sdl, WinUser, WinGdi, WinKernel, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        match WinWindow.open(title, w, h) {
+            .Some(ww) => .Some(PlatformWindow { linux: LinuxWindow.empty(), win: move ww })
+            .None => .None
+        }
+    } else {
+        match LinuxWindow.open(title, w, h) {
+            .Some(lw) => .Some(PlatformWindow { linux: move lw, win: WinWindow.empty() })
+            .None => .None
+        }
+    }
+}
+
+pub fn PlatformWindow.close(mut pw: PlatformWindow) needs { Sdl, WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.close()
+    } else {
+        pw.linux.close()
+    }
+}
+
+pub fn PlatformWindow.size(pw: PlatformWindow) -> (f32, f32) needs { Sdl, WinUser } {
+    if std.os.target() is .Windows {
+        pw.win.size()
+    } else {
+        pw.linux.size()
+    }
+}
+
+pub fn PlatformWindow.set_title(mut pw: PlatformWindow, title: str) needs { Sdl, WinUser } {
+    if std.os.target() is .Windows {
+        pw.win.set_title(title)
+    } else {
+        pw.linux.set_title(title)
+    }
+}
+
+pub fn PlatformWindow.set_fullscreen(mut pw: PlatformWindow, fs: bool) needs { Sdl, WinUser } {
+    if std.os.target() is .Windows {
+        pw.win.set_fullscreen(fs)
+    } else {
+        pw.linux.set_fullscreen(fs)
+    }
+}
+
+pub fn PlatformWindow.poll_event(mut pw: PlatformWindow) -> Option<PlatformEvent> needs { Sdl, WinUser } {
+    if std.os.target() is .Windows {
+        pw.win.poll_event()
+    } else {
+        pw.linux.poll_event()
+    }
+}
+
+pub fn platform_delay(ms: u32) needs { Sdl, WinKernel } {
+    if std.os.target() is .Windows {
+        WinKernel.sleep(ms)
+    } else {
+        Sdl.delay(ms)
+    }
+}
+
+pub fn PlatformWindow.clipboard_get(pw: PlatformWindow) -> str needs { Sdl, WinUser, WinKernel } {
+    if std.os.target() is .Windows {
+        win_clipboard_get(pw.win.hwnd)
+    } else {
+        linux_clipboard_get()
+    }
+}
+
+pub fn PlatformWindow.clipboard_set(pw: PlatformWindow, text: str) -> bool needs { Sdl, WinUser, WinKernel } {
+    if std.os.target() is .Windows {
+        win_clipboard_set(pw.win.hwnd, text)
+    } else {
+        linux_clipboard_set(text)
+    }
+}
+
+pub fn PlatformWindow.begin_frame(mut pw: PlatformWindow, w: f32, h: f32, bg: Rgba, draw_glow: bool) needs { Sdl, WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.begin_frame(w, h, bg, draw_glow)
+    } else {
+        pw.linux.begin_frame(w, h, bg, draw_glow)
+    }
+}
+
+pub fn PlatformWindow.end_frame(mut pw: PlatformWindow) needs { Sdl, WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.end_frame()
+    } else {
+        pw.linux.end_frame()
+    }
+}
+
+pub fn PlatformWindow.fill_rect(mut pw: PlatformWindow, r: Rect, c: Rgba) needs { Sdl, WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.fill_rect(r, c)
+    } else {
+        pw.linux.fill_rect(r, c)
+    }
+}
+
+pub fn PlatformWindow.stroke_rect(mut pw: PlatformWindow, r: Rect, c: Rgba) needs { Sdl, WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.stroke_rect(r, c)
+    } else {
+        pw.linux.stroke_rect(r, c)
+    }
+}
+
+pub fn PlatformWindow.draw_panel(mut pw: PlatformWindow, r: Rect, bg: Rgba, border: Rgba) needs { Sdl, WinUser, WinGdi } {
+    pw.fill_rect(r, bg)
+    pw.stroke_rect(r, border)
+}
+
+pub fn PlatformWindow.draw_line(mut pw: PlatformWindow, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgba) needs { Sdl, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.draw_line(x1, y1, x2, y2, c)
+    } else {
+        pw.linux.draw_line(x1, y1, x2, y2, c)
+    }
+}
+
+pub fn PlatformWindow.draw_droplet(mut pw: PlatformWindow, x: f32, y: f32, w: f32, h: f32, c: Rgba) needs { Sdl, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.draw_droplet(x, y, w, h)
+    } else {
+        pw.linux.draw_droplet(x, y, w, h, c)
+    }
+}
+
+pub fn PlatformWindow.measure_text(pw: PlatformWindow, role: FontRole, text: str) -> f32 needs { WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.measure_text(role, text)
+    } else {
+        pw.linux.measure_text(role, text)
+    }
+}
+
+pub fn PlatformWindow.draw_text(mut pw: PlatformWindow, role: FontRole, x: f32, y: f32, text: str, c: Rgba) needs { Sdl, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.draw_text(role, x, y, text, c)
+    } else {
+        pw.linux.draw_text(role, x, y, text, c)
+    }
+}
+
+pub fn PlatformWindow.draw_text_centered(mut pw: PlatformWindow, role: FontRole, r: Rect, text: str, c: Rgba) needs { Sdl, WinGdi } {
+    let tw = pw.measure_text(role, text)
+    let fpx = font_role_px(role)
+    let tx = r.x + (r.w - tw) * 0.5
+    let ty = r.y + (r.h - fpx) * 0.5 - 1.0
+    pw.draw_text(role, tx, ty, text, c)
+}
+
+pub fn PlatformWindow.upload_video_frame(
+    mut pw: PlatformWindow,
+    width: u32,
+    height: u32,
+    format: FrameFormat,
+    data: [u8]
+) -> bool needs { Sdl } {
+    if std.os.target() is .Windows {
+        pw.win.upload_video_frame(width, height, format, data)
+    } else {
+        pw.linux.upload_video_frame(width, height, format, data)
+    }
+}
+
+pub fn PlatformWindow.draw_video_frame(mut pw: PlatformWindow, dst: Rect) needs { Sdl, WinGdi } {
+    if std.os.target() is .Windows {
+        pw.win.draw_video_frame(dst)
+    } else {
+        pw.linux.draw_video_frame(dst)
+    }
+}
+
+pub fn PlatformWindow.clear_video_frame(mut pw: PlatformWindow) {
+    if std.os.target() is .Windows {
+        pw.win.clear_video_frame()
+    } else {
+        pw.linux.clear_video_frame()
+    }
+}
+
+/// Lists open desktop windows on the current OS (Hyprland Unix IPC on Linux, Win32 Z-order on Windows).
+pub fn platform_list_windows(runtime_dir: Option<str>, hypr_sig: Option<str>) -> Vec<WindowEntry> needs { WinUser, std.sys.Net, std.sys.Process, std.sys.Unix } {
+    if std.os.target() is .Windows {
+        win_list_windows()
+    } else {
+        list_open_windows(runtime_dir, hypr_sig)
+    }
+}
+
+/// Captures one BGRA32 desktop or window frame directly on Windows via Win32 GDI.
+/// Returns `Some((w, h))` on success, writing BGRA32 pixels into `bgra_out`.
+pub fn platform_capture_win_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -> Option<(u32, u32)> needs { WinUser, WinGdi } {
+    if std.os.target() is .Windows {
+        win_capture_bgra(target, mut bgra_out)
+    } else {
+        .None
+    }
+}

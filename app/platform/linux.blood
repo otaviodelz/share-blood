@@ -1,0 +1,1803 @@
+namespace app
+
+// Linux Native Platform Backend:
+// - Windowing, GPU rendering & clipboard: SDL3 (`@target(os: "linux")`)
+// - Typography: FreeType 2 glyph atlases (`Adwaita Mono`, full Latin-1 Portuguese accents)
+// - Hardware H.264 decoding: libavcodec VAAPI NV12 / CPU YUV420P (`@target(os: "linux")`)
+// - Window discovery: direct Hyprland Unix IPC socket (+ `hyprctl` fallback)
+// - Screen/Window capture: `gpu-screen-recorder`, `grim`, `x11grab`
+
+priv const SDL_INIT_VIDEO: u32 = 0x20
+priv const SDL_WINDOW_RESIZABLE: u64 = 0x20
+priv const SDL_PIXELFORMAT_RGBA32: u32 = 0x16762004
+priv const SDL_PIXELFORMAT_BGRA32: u32 = 0x16362004
+priv const SDL_PIXELFORMAT_IYUV: u32 = 0x56555949
+priv const SDL_PIXELFORMAT_NV12: u32 = 0x3231564e
+priv const SDL_TEXTUREACCESS_STREAMING: i32 = 1
+priv const SDL_SCALEMODE_LINEAR: i32 = 1
+priv const SDL_BLENDMODE_BLEND: u32 = 0x1
+
+priv const SDL_EVENT_QUIT: u32 = 0x100
+priv const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210
+priv const SDL_EVENT_KEY_DOWN: u32 = 0x300
+priv const SDL_EVENT_TEXT_INPUT: u32 = 0x303
+priv const SDL_EVENT_MOUSE_MOTION: u32 = 0x400
+priv const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401
+priv const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403
+
+priv const SDL_KMOD_CTRL: u16 = 0xc0
+priv const SDLK_RETURN: u32 = 0x0d
+priv const SDLK_BACKSPACE: u32 = 0x08
+priv const SDLK_ESCAPE: u32 = 0x1b
+priv const SDLK_TAB: u32 = 0x09
+priv const SDLK_C: u32 = 0x63
+priv const SDLK_V: u32 = 0x76
+priv const SDLK_F11: u32 = 0x40000044
+
+priv const FT_LOAD_RENDER: i32 = 4
+priv const FT_OFF_FACE_GLYPH: u64 = 152
+priv const FT_OFF_GLYPH_ADVANCE_X: u64 = 128
+priv const FT_OFF_GLYPH_BITMAP: u64 = 152
+priv const FT_OFF_GLYPH_BITMAP_LEFT: u64 = 192
+priv const FT_OFF_GLYPH_BITMAP_TOP: u64 = 196
+
+priv const AV_CODEC_ID_H264: i32 = 27
+priv const AV_PIX_FMT_YUV420P: i32 = 0
+priv const AV_PIX_FMT_YUVJ420P: i32 = 12
+priv const AV_PIX_FMT_NV12: i32 = 23
+priv const AV_PIX_FMT_VAAPI: i32 = 44
+priv const AV_HWDEVICE_TYPE_VAAPI: i32 = 3
+priv const AV_CODEC_FLAG_LOW_DELAY: i32 = 0x80000
+priv const FF_THREAD_SLICE: i32 = 2
+priv const AV_LOG_QUIET: i32 = -8
+
+priv const AV_OFF_CTX_FLAGS: u64 = 64
+priv const AV_OFF_CTX_HW_DEVICE_CTX: u64 = 560
+priv const AV_OFF_CTX_THREAD_COUNT: u64 = 656
+priv const AV_OFF_CTX_THREAD_TYPE: u64 = 660
+priv const AV_OFF_PKT_DATA: u64 = 24
+priv const AV_OFF_FRAME_DATA: u64 = 0
+priv const AV_OFF_FRAME_LINESIZE: u64 = 64
+priv const AV_OFF_FRAME_WIDTH: u64 = 104
+priv const AV_OFF_FRAME_HEIGHT: u64 = 108
+priv const AV_OFF_FRAME_FORMAT: u64 = 116
+
+@repr(C)
+pub struct SdlEventBuf {
+    pub bytes: [u8; 128]
+}
+
+priv fn SdlEventBuf.zero() -> SdlEventBuf {
+    SdlEventBuf { bytes: [0; 128] }
+}
+
+priv fn le_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1].to_u32() << 8
+    let b2 = b[at + 2].to_u32() << 16
+    let b3 = b[at + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn le_u64(b: [u8], at: u64) -> u64 {
+    let lo = le_u32(b, at).to_u64()
+    let hi = le_u32(b, at + 4).to_u64() << 32
+    lo | hi
+}
+
+priv fn SdlEventBuf.event_type(ev: SdlEventBuf) -> u32 { le_u32(ev.bytes, 0) }
+priv fn SdlEventBuf.key_code(ev: SdlEventBuf) -> u32 { le_u32(ev.bytes, 28) }
+priv fn SdlEventBuf.key_mod(ev: SdlEventBuf) -> u16 { le_u16(ev.bytes, 32) }
+priv fn SdlEventBuf.mouse_button(ev: SdlEventBuf) -> u8 { ev.bytes[24] }
+priv fn SdlEventBuf.mouse_button_x(ev: SdlEventBuf) -> f32 { std.f32.from_bits(le_u32(ev.bytes, 28)) }
+priv fn SdlEventBuf.mouse_button_y(ev: SdlEventBuf) -> f32 { std.f32.from_bits(le_u32(ev.bytes, 32)) }
+priv fn SdlEventBuf.mouse_motion_x(ev: SdlEventBuf) -> f32 { std.f32.from_bits(le_u32(ev.bytes, 28)) }
+priv fn SdlEventBuf.mouse_motion_y(ev: SdlEventBuf) -> f32 { std.f32.from_bits(le_u32(ev.bytes, 32)) }
+priv fn SdlEventBuf.wheel_y(ev: SdlEventBuf) -> f32 { std.f32.from_bits(le_u32(ev.bytes, 28)) }
+priv fn SdlEventBuf.text_ptr(ev: SdlEventBuf) -> u64 { le_u64(ev.bytes, 24) }
+
+@target(os: "linux")
+pub extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(win: u64) = "SDL_DestroyWindow"
+    fn set_window_title(win: u64, title: std.ffi.CStr) -> bool = "SDL_SetWindowTitle"
+    fn get_window_size(win: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn set_window_fullscreen(win: u64, fullscreen: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn start_text_input(win: u64) -> bool = "SDL_StartTextInput"
+    fn stop_text_input(win: u64) -> bool = "SDL_StopTextInput"
+    fn create_renderer(win: u64, name: Option<std.ffi.CStr>) -> u64 = "SDL_CreateRenderer"
+    fn destroy_renderer(ren: u64) = "SDL_DestroyRenderer"
+    fn set_draw_color(ren: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor"
+    fn set_draw_blend_mode(ren: u64, mode: u32) -> bool = "SDL_SetRenderDrawBlendMode"
+    fn render_clear(ren: u64) -> bool = "SDL_RenderClear"
+    fn render_fill_rect(ren: u64, rect: Rect) -> bool = "SDL_RenderFillRect"
+    fn render_rect(ren: u64, rect: Rect) -> bool = "SDL_RenderRect"
+    fn render_line(ren: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> bool = "SDL_RenderLine"
+    fn render_present(ren: u64) -> bool = "SDL_RenderPresent"
+    fn set_render_scale(ren: u64, sx: f32, sy: f32) -> bool = "SDL_SetRenderScale"
+    fn render_debug_text(ren: u64, x: f32, y: f32, text: std.ffi.CStr) -> bool = "SDL_RenderDebugText"
+    fn create_texture(ren: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn set_texture_scale_mode(tex: u64, mode: i32) -> bool = "SDL_SetTextureScaleMode"
+    fn set_texture_blend_mode(tex: u64, mode: u32) -> bool = "SDL_SetTextureBlendMode"
+    fn set_texture_color_mod(tex: u64, r: u8, g: u8, b: u8) -> bool = "SDL_SetTextureColorMod"
+    fn set_texture_alpha_mod(tex: u64, a: u8) -> bool = "SDL_SetTextureAlphaMod"
+    fn update_texture(tex: u64, rect: u64, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
+    fn update_yuv_texture(
+        tex: u64,
+        rect: u64,
+        @ptr y_plane: [u8],
+        y_pitch: i32,
+        @ptr u_plane: [u8],
+        u_pitch: i32,
+        @ptr v_plane: [u8],
+        v_pitch: i32
+    ) -> bool = "SDL_UpdateYUVTexture"
+    fn update_nv_texture(
+        tex: u64,
+        rect: u64,
+        @ptr y_plane: [u8],
+        y_pitch: i32,
+        @ptr uv_plane: [u8],
+        uv_pitch: i32
+    ) -> bool = "SDL_UpdateNVTexture"
+    fn render_texture(ren: u64, tex: u64, srcrect: u64, dstrect: Rect) -> bool = "SDL_RenderTexture"
+    fn render_texture_part(ren: u64, tex: u64, srcrect: Rect, dstrect: Rect) -> bool = "SDL_RenderTexture"
+    fn destroy_texture(tex: u64) = "SDL_DestroyTexture"
+    fn poll_event(mut ev: SdlEventBuf) -> bool = "SDL_PollEvent"
+    fn delay(ms: u32) = "SDL_Delay"
+    fn set_clipboard_text(text: std.ffi.CStr) -> bool = "SDL_SetClipboardText"
+    fn get_clipboard_text() -> u64 = "SDL_GetClipboardText"
+    fn strlcpy(@ptr mut dst: [u8], src: u64, maxlen: std.ffi.CSize) -> std.ffi.CSize = "SDL_strlcpy"
+    fn memcpy(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+    fn free_ptr(ptr: u64) = "SDL_free"
+}
+
+@target(os: "linux")
+pub extern service Ft {
+    fn init(mut lib: u64) -> i32 = "FT_Init_FreeType"
+    fn done(lib: u64) -> i32 = "FT_Done_FreeType"
+    fn new_face(lib: u64, path: std.ffi.CStr, index: i64, mut face: u64) -> i32 = "FT_New_Face"
+    fn done_face(face: u64) -> i32 = "FT_Done_Face"
+    fn set_pixel_sizes(face: u64, w: u32, h: u32) -> i32 = "FT_Set_Pixel_Sizes"
+    fn load_char(face: u64, code: u64, flags: i32) -> i32 = "FT_Load_Char"
+}
+
+@target(os: "linux")
+pub shareable extern service MemCpy {
+    fn copy_from(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+    fn copy_to(dst: u64, @ptr src: [u8], len: std.ffi.CSize) -> u64 = "SDL_memcpy"
+}
+
+@target(os: "linux")
+pub shareable extern service Av {
+    fn log_set_level(level: i32) = "av_log_set_level"
+    fn find_decoder(codec_id: i32) -> u64 = "avcodec_find_decoder"
+    fn alloc_context(codec: u64) -> u64 = "avcodec_alloc_context3"
+    fn free_context(mut ctx: u64) = "avcodec_free_context"
+    fn open2(ctx: u64, codec: u64, opts: u64) -> i32 = "avcodec_open2"
+    fn send_packet(ctx: u64, pkt: u64) -> i32 = "avcodec_send_packet"
+    fn receive_frame(ctx: u64, frame: u64) -> i32 = "avcodec_receive_frame"
+    fn packet_alloc() -> u64 = "av_packet_alloc"
+    fn packet_free(mut pkt: u64) = "av_packet_free"
+    fn new_packet(pkt: u64, size: i32) -> i32 = "av_new_packet"
+    fn packet_unref(pkt: u64) = "av_packet_unref"
+    fn frame_alloc() -> u64 = "av_frame_alloc"
+    fn frame_free(mut frame: u64) = "av_frame_free"
+    fn frame_unref(frame: u64) = "av_frame_unref"
+    fn hwdevice_ctx_create(mut dev_ctx: u64, dev_type: i32, dev_path: Option<std.ffi.CStr>, opts: u64, flags: i32) -> i32 = "av_hwdevice_ctx_create"
+    fn hwframe_transfer_data(dst: u64, src: u64, flags: i32) -> i32 = "av_hwframe_transfer_data"
+    fn buffer_ref(buf: u64) -> u64 = "av_buffer_ref"
+    fn buffer_unref(mut buf: u64) = "av_buffer_unref"
+}
+
+// ---------------------------------------------------------------------------
+// FreeType Glyph Atlas + SDL3 Window Backend
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct GlyphInfo {
+    pub ax: f32
+    pub ay: f32
+    pub aw: f32
+    pub ah: f32
+    pub bearing_x: f32
+    pub bearing_y: f32
+    pub advance: f32
+    pub valid: bool
+}
+
+priv fn empty_glyph() -> GlyphInfo {
+    GlyphInfo { ax: 0.0, ay: 0.0, aw: 0.0, ah: 0.0, bearing_x: 0.0, bearing_y: 0.0, advance: 0.0, valid: false }
+}
+
+pub struct FontAtlas {
+    pub tex: u64
+    pub size_px: f32
+    pub ascent: f32
+    pub line_h: f32
+    pub glyphs: Vec<GlyphInfo>
+}
+
+pub fn FontAtlas.empty(size_px: f32) -> FontAtlas {
+    FontAtlas {
+        tex: 0
+        size_px
+        ascent: size_px * 0.8
+        line_h: size_px * 1.35
+        glyphs: []
+    }
+}
+
+priv fn FontAtlas.destroy(mut f: FontAtlas) needs { Sdl } {
+    if f.tex != 0 {
+        Sdl.destroy_texture(f.tex)
+        f.tex = 0
+    }
+}
+
+priv fn read_cstr_lossy(addr: u64, max_len: u64) -> str needs { Sdl } {
+    if addr == 0 {
+        return ""
+    }
+    let cap: u64 = if max_len > 255 { 255 } else { max_len }
+    let buf: [u8; 256] = [0; 256]
+    let n = Sdl.strlcpy(mut buf, addr, std.ffi.CSize.from_u64(cap + 1)).to_u64()
+    let take: u64 = if n < cap { n } else { cap }
+    std.text.from_utf8_lossy(buf[0..take])
+}
+
+pub fn linux_clipboard_set(text: str) -> bool needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str(text)
+        match cs {
+            .Ok(c) => Sdl.set_clipboard_text(c)
+            .Err(_) => false
+        }
+    }
+}
+
+pub fn linux_clipboard_get() -> str needs { Sdl } {
+    let raw = Sdl.get_clipboard_text()
+    if raw == 0 {
+        return ""
+    }
+    let text = read_cstr_lossy(raw, 256)
+    Sdl.free_ptr(raw)
+    text
+}
+
+priv fn read_ptr_u64(addr: u64) -> u64 needs { Sdl } {
+    let b: [u8; 8] = [0; 8]
+    let _ = Sdl.memcpy(mut b, addr, std.ffi.CSize.from_u64(8))
+    let lo = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+    let hi = b[4].to_u64() | (b[5].to_u64() << 8) | (b[6].to_u64() << 16) | (b[7].to_u64() << 24)
+    lo | (hi << 32)
+}
+
+priv fn read_ptr_u32(addr: u64) -> u32 needs { Sdl } {
+    let b: [u8; 4] = [0; 4]
+    let _ = Sdl.memcpy(mut b, addr, std.ffi.CSize.from_u64(4))
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+priv fn read_ptr_i32(addr: u64) -> i32 needs { Sdl } {
+    read_ptr_u32(addr).to_i32()
+}
+
+priv fn open_first_face(ft_lib: u64, paths: [str]) -> u64 needs { Ft } {
+    for p in paths {
+        let face: u64 = 0
+        let rc: i32 = provide { std.mem.Arena } {
+            let cs = try std.ffi.CStr.from_str(p)
+            match cs {
+                .Ok(c) => Ft.new_face(ft_lib, c, 0, mut face)
+                .Err(_) => -1
+            }
+        }
+        if rc == 0 && face != 0 {
+            return face
+        }
+    }
+    0
+}
+
+priv fn bake_font(ren: u64, ft_lib: u64, paths: [str], size_px: u32) -> FontAtlas needs { Ft, Sdl } {
+    let face = open_first_face(ft_lib, paths)
+    if face == 0 {
+        return FontAtlas.empty(size_px.to_f32())
+    }
+    defer { let _ = Ft.done_face(face) }
+
+    let _ = Ft.set_pixel_sizes(face, 0, size_px)
+
+    let atlas_w: u64 = 512
+    let atlas_h: u64 = if size_px >= 28 { 512 } else { 256 }
+    let pixels = Vec.filled<u8>(atlas_w * atlas_h * 4, 0)
+    let glyphs = Vec.with_capacity<GlyphInfo>(256)
+    for _ in 0u64..256 {
+        glyphs.push(empty_glyph())
+    }
+
+    let pen_x: u64 = 2
+    let pen_y: u64 = 2
+    let row_h: u64 = 0
+    let max_ascent: f32 = size_px.to_f32() * 0.78
+    let row_scratch = Vec.with_capacity<u8>(256)
+
+    for cp in 32u64..256 {
+        if cp >= 127 && cp < 160 {
+            continue
+        }
+        if Ft.load_char(face, cp, FT_LOAD_RENDER) != 0 {
+            continue
+        }
+        let glyph_ptr = read_ptr_u64(face + FT_OFF_FACE_GLYPH)
+        if glyph_ptr == 0 {
+            continue
+        }
+        let adv_26_6 = read_ptr_u64(glyph_ptr + FT_OFF_GLYPH_ADVANCE_X).to_i64()
+        let advance = (adv_26_6 >> 6).to_f32()
+        let bmp_addr = glyph_ptr + FT_OFF_GLYPH_BITMAP
+        let rows = read_ptr_u32(bmp_addr).to_u64()
+        let width = read_ptr_u32(bmp_addr + 4).to_u64()
+        let pitch_i = read_ptr_i32(bmp_addr + 8)
+        let buf_ptr = read_ptr_u64(bmp_addr + 16)
+        let b_left = read_ptr_i32(glyph_ptr + FT_OFF_GLYPH_BITMAP_LEFT).to_f32()
+        let b_top = read_ptr_i32(glyph_ptr + FT_OFF_GLYPH_BITMAP_TOP).to_f32()
+        if b_top > max_ascent && cp >= 65 && cp <= 90 {
+            max_ascent = b_top
+        }
+
+        if width == 0 || rows == 0 || buf_ptr == 0 {
+            glyphs[cp] = GlyphInfo {
+                ax: 0.0, ay: 0.0, aw: 0.0, ah: 0.0,
+                bearing_x: b_left, bearing_y: b_top, advance, valid: true
+            }
+            continue
+        }
+
+        if pen_x + width + 2 > atlas_w {
+            pen_x = 2
+            pen_y += row_h + 2
+            row_h = 0
+        }
+        if pen_y + rows + 2 > atlas_h {
+            break
+        }
+        if rows > row_h {
+            row_h = rows
+        }
+
+        let pitch_abs: u64 = if pitch_i < 0 { (0 - pitch_i).to_u64() } else { pitch_i.to_u64() }
+        if row_scratch.len() < width {
+            row_scratch.clear()
+            for _ in 0..width {
+                row_scratch.push(0)
+            }
+        }
+        for ry in 0..rows {
+            let src_row = buf_ptr + ry * pitch_abs
+            let row_slice = row_scratch.slice_mut(0, width)
+            let _ = Sdl.memcpy(mut row_slice, src_row, std.ffi.CSize.from_u64(width))
+            let dst_base = ((pen_y + ry) * atlas_w + pen_x) * 4
+            for rx in 0..width {
+                let alpha = row_scratch[rx]
+                if alpha > 0 {
+                    let di = dst_base + rx * 4
+                    pixels[di] = 255
+                    pixels[di + 1] = 255
+                    pixels[di + 2] = 255
+                    pixels[di + 3] = alpha
+                }
+            }
+        }
+
+        glyphs[cp] = GlyphInfo {
+            ax: pen_x.to_f32(), ay: pen_y.to_f32(), aw: width.to_f32(), ah: rows.to_f32(),
+            bearing_x: b_left, bearing_y: b_top, advance, valid: true
+        }
+        pen_x += width + 2
+    }
+
+    let tex = Sdl.create_texture(ren, SDL_PIXELFORMAT_RGBA32, 0, atlas_w.to_i32(), atlas_h.to_i32())
+    if tex != 0 {
+        let _ = Sdl.set_texture_blend_mode(tex, SDL_BLENDMODE_BLEND)
+        let _ = Sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
+        let _ = Sdl.update_texture(tex, 0, pixels, (atlas_w * 4).to_i32())
+    }
+
+    FontAtlas {
+        tex
+        size_px: size_px.to_f32()
+        ascent: max_ascent
+        line_h: size_px.to_f32() * 1.4
+        glyphs
+    }
+}
+
+priv fn FontAtlas.measure(f: FontAtlas, text: str) -> f32 {
+    if f.tex == 0 || f.glyphs.len() < 256 {
+        return text.len().to_f32() * f.size_px
+    }
+    let w: f32 = 0.0
+    for c in text.chars() {
+        let idx: u64 = if c < 256 { c.to_u64() } else { 63 }
+        let g = f.glyphs[idx]
+        if g.valid {
+            w += g.advance
+        } else {
+            w += f.size_px * 0.6
+        }
+    }
+    w
+}
+
+priv fn FontAtlas.draw(f: FontAtlas, ren: u64, x: f32, y: f32, text: str, c: Rgba) needs { Sdl } {
+    if text.is_empty() {
+        return
+    }
+    if f.tex == 0 || f.glyphs.len() < 256 {
+        let scale = f.size_px / 8.0
+        let _ = Sdl.set_draw_color(ren, c.r, c.g, c.b, c.a)
+        let _ = Sdl.set_render_scale(ren, scale, scale)
+        provide { std.mem.Arena } {
+            let cs = try std.ffi.CStr.from_str(text)
+            if cs is .Ok(c_text) {
+                let _ = Sdl.render_debug_text(ren, x / scale, y / scale, c_text)
+            }
+        }
+        let _ = Sdl.set_render_scale(ren, 1.0, 1.0)
+        return
+    }
+    let _ = Sdl.set_texture_color_mod(f.tex, c.r, c.g, c.b)
+    let _ = Sdl.set_texture_alpha_mod(f.tex, c.a)
+    let pen_x = x
+    let baseline = y + f.ascent
+    for ch in text.chars() {
+        let idx: u64 = if ch < 256 { ch.to_u64() } else { 63 }
+        let g = f.glyphs[idx]
+        if g.valid {
+            if g.aw > 0.0 && g.ah > 0.0 {
+                let src = Rect { x: g.ax, y: g.ay, w: g.aw, h: g.ah }
+                let dst = Rect {
+                    x: pen_x + g.bearing_x
+                    y: baseline - g.bearing_y
+                    w: g.aw
+                    h: g.ah
+                }
+                let _ = Sdl.render_texture_part(ren, f.tex, src, dst)
+            }
+            pen_x += g.advance
+        } else {
+            pen_x += f.size_px * 0.6
+        }
+    }
+}
+
+priv fn bake_sdl_droplet(ren: u64) -> u64 needs { Sdl } {
+    let pixels = build_droplet_pixels(false, Rgba { r: 255, g: 255, b: 255 }, Rgba { r: 0, g: 0, b: 0 })
+    let tex = Sdl.create_texture(ren, SDL_PIXELFORMAT_RGBA32, 0, 64, 80)
+    if tex != 0 {
+        let _ = Sdl.set_texture_blend_mode(tex, SDL_BLENDMODE_BLEND)
+        let _ = Sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
+        let _ = Sdl.update_texture(tex, 0, pixels, 64 * 4)
+    }
+    tex
+}
+
+priv fn bake_sdl_glow(ren: u64) -> u64 needs { Sdl } {
+    let pixels = build_glow_pixels(false)
+    let tex = Sdl.create_texture(ren, SDL_PIXELFORMAT_RGBA32, 0, 256, 160)
+    if tex != 0 {
+        let _ = Sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
+        let _ = Sdl.update_texture(tex, 0, pixels, 256 * 4)
+    }
+    tex
+}
+
+pub struct LinuxWindow {
+    win: u64 = 0
+    ren: u64 = 0
+    mono_sm: FontAtlas
+    mono_md: FontAtlas
+    mono_md_bold: FontAtlas
+    mono_lg: FontAtlas
+    display: FontAtlas
+    droplet_tex: u64 = 0
+    glow_tex: u64 = 0
+    video_tex: u64 = 0
+    video_fmt: u32 = 0
+    video_w: u32 = 0
+    video_h: u32 = 0
+    ev: SdlEventBuf
+}
+
+pub fn LinuxWindow.empty() -> LinuxWindow {
+    LinuxWindow {
+        mono_sm: FontAtlas.empty(12.0)
+        mono_md: FontAtlas.empty(14.0)
+        mono_md_bold: FontAtlas.empty(14.0)
+        mono_lg: FontAtlas.empty(22.0)
+        display: FontAtlas.empty(38.0)
+        ev: SdlEventBuf.zero()
+    }
+}
+
+pub fn LinuxWindow.open(title: str, w: i32, h: i32) -> Option<LinuxWindow> needs { Ft, Sdl, std.sys.Stdio } {
+    if !Sdl.init(SDL_INIT_VIDEO) {
+        std.sys.Stdio.eprintln("Falha ao inicializar SDL3 video")
+        return .None
+    }
+    let win: u64 = provide { std.mem.Arena } {
+        let title_cs = try std.ffi.CStr.from_str(title)
+        match title_cs {
+            .Ok(c) => Sdl.create_window(c, w, h, SDL_WINDOW_RESIZABLE)
+            .Err(_) => 0
+        }
+    }
+    if win == 0 {
+        std.sys.Stdio.eprintln("Falha ao criar janela SDL3")
+        Sdl.quit()
+        return .None
+    }
+    let ren = Sdl.create_renderer(win, .None)
+    if ren == 0 {
+        std.sys.Stdio.eprintln("Falha ao criar renderer SDL3")
+        Sdl.destroy_window(win)
+        Sdl.quit()
+        return .None
+    }
+    let _ = Sdl.set_draw_blend_mode(ren, SDL_BLENDMODE_BLEND)
+    let _ = Sdl.start_text_input(win)
+
+    let regular_paths: [str; 3] = [
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
+    ]
+    let bold_paths: [str; 3] = [
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf"
+    ]
+
+    let ft_lib: u64 = 0
+    let mono_sm = FontAtlas.empty(12.0)
+    let mono_md = FontAtlas.empty(14.0)
+    let mono_md_bold = FontAtlas.empty(14.0)
+    let mono_lg = FontAtlas.empty(22.0)
+    let display = FontAtlas.empty(38.0)
+    if Ft.init(mut ft_lib) == 0 && ft_lib != 0 {
+        mono_sm = bake_font(ren, ft_lib, regular_paths, 12)
+        mono_md = bake_font(ren, ft_lib, regular_paths, 14)
+        mono_md_bold = bake_font(ren, ft_lib, bold_paths, 14)
+        mono_lg = bake_font(ren, ft_lib, bold_paths, 22)
+        display = bake_font(ren, ft_lib, bold_paths, 38)
+        let _ = Ft.done(ft_lib)
+    }
+
+    .Some(LinuxWindow {
+        win
+        ren
+        mono_sm
+        mono_md
+        mono_md_bold
+        mono_lg
+        display
+        droplet_tex: bake_sdl_droplet(ren)
+        glow_tex: bake_sdl_glow(ren)
+        video_tex: 0
+        video_fmt: 0
+        video_w: 0
+        video_h: 0
+        ev: SdlEventBuf.zero()
+    })
+}
+
+pub fn LinuxWindow.close(mut lw: LinuxWindow) needs { Sdl } {
+    lw.mono_sm.destroy()
+    lw.mono_md.destroy()
+    lw.mono_md_bold.destroy()
+    lw.mono_lg.destroy()
+    lw.display.destroy()
+    if lw.droplet_tex != 0 { Sdl.destroy_texture(lw.droplet_tex); lw.droplet_tex = 0 }
+    if lw.glow_tex != 0 { Sdl.destroy_texture(lw.glow_tex); lw.glow_tex = 0 }
+    if lw.video_tex != 0 { Sdl.destroy_texture(lw.video_tex); lw.video_tex = 0 }
+    if lw.win != 0 {
+        let _ = Sdl.stop_text_input(lw.win)
+    }
+    if lw.ren != 0 { Sdl.destroy_renderer(lw.ren); lw.ren = 0 }
+    if lw.win != 0 { Sdl.destroy_window(lw.win); lw.win = 0 }
+    Sdl.quit()
+}
+
+pub fn LinuxWindow.size(lw: LinuxWindow) -> (f32, f32) needs { Sdl } {
+    let out_w: i32 = 1120
+    let out_h: i32 = 740
+    if lw.win != 0 && Sdl.get_window_size(lw.win, mut out_w, mut out_h) {
+        return (out_w.to_f32(), out_h.to_f32())
+    }
+    (1120.0, 740.0)
+}
+
+pub fn LinuxWindow.set_title(lw: LinuxWindow, title: str) needs { Sdl } {
+    if lw.win == 0 {
+        return
+    }
+    provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str(title)
+        if cs is .Ok(c) {
+            let _ = Sdl.set_window_title(lw.win, c)
+        }
+    }
+}
+
+pub fn LinuxWindow.set_fullscreen(lw: LinuxWindow, fs: bool) needs { Sdl } {
+    if lw.win != 0 {
+        let _ = Sdl.set_window_fullscreen(lw.win, fs)
+    }
+}
+
+pub fn LinuxWindow.poll_event(mut lw: LinuxWindow) -> Option<PlatformEvent> needs { Sdl } {
+    while Sdl.poll_event(mut lw.ev) {
+        let kind = lw.ev.event_type()
+        if kind == SDL_EVENT_QUIT || kind == SDL_EVENT_WINDOW_CLOSE_REQUESTED {
+            return .Some(.Quit)
+        }
+        if kind == SDL_EVENT_MOUSE_MOTION {
+            return .Some(.MouseMove { x: lw.ev.mouse_motion_x(), y: lw.ev.mouse_motion_y() })
+        }
+        if kind == SDL_EVENT_MOUSE_BUTTON_DOWN && lw.ev.mouse_button() == 1 {
+            return .Some(.MouseDownLeft { x: lw.ev.mouse_button_x(), y: lw.ev.mouse_button_y() })
+        }
+        if kind == SDL_EVENT_MOUSE_WHEEL {
+            return .Some(.MouseWheel { dy: lw.ev.wheel_y() })
+        }
+        if kind == SDL_EVENT_TEXT_INPUT {
+            let text = read_cstr_lossy(lw.ev.text_ptr(), 64)
+            return .Some(.TextInput { text })
+        }
+        if kind == SDL_EVENT_KEY_DOWN {
+            let key = lw.ev.key_code()
+            let mods = lw.ev.key_mod()
+            let ctrl = (mods & SDL_KMOD_CTRL) != 0
+            if key == SDLK_RETURN { return .Some(.KeyDown { key: .Return }) }
+            if key == SDLK_BACKSPACE { return .Some(.KeyDown { key: .Backspace }) }
+            if key == SDLK_ESCAPE { return .Some(.KeyDown { key: .Escape }) }
+            if key == SDLK_TAB { return .Some(.KeyDown { key: .Tab }) }
+            if key == SDLK_F11 { return .Some(.KeyDown { key: .F11 }) }
+            if ctrl && key == SDLK_C { return .Some(.KeyDown { key: .Copy }) }
+            if ctrl && key == SDLK_V { return .Some(.KeyDown { key: .Paste }) }
+        }
+    }
+    .None
+}
+
+pub fn LinuxWindow.begin_frame(lw: LinuxWindow, w: f32, h: f32, bg: Rgba, draw_glow: bool) needs { Sdl } {
+    let _ = Sdl.set_draw_color(lw.ren, bg.r, bg.g, bg.b, 255)
+    let _ = Sdl.render_clear(lw.ren)
+    if draw_glow && lw.glow_tex != 0 {
+        let _ = Sdl.render_texture(lw.ren, lw.glow_tex, 0, Rect { x: 0.0, y: 0.0, w, h })
+    }
+}
+
+pub fn LinuxWindow.end_frame(lw: LinuxWindow) needs { Sdl } {
+    let _ = Sdl.render_present(lw.ren)
+}
+
+pub fn LinuxWindow.fill_rect(lw: LinuxWindow, r: Rect, c: Rgba) needs { Sdl } {
+    let _ = Sdl.set_draw_color(lw.ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.render_fill_rect(lw.ren, r)
+}
+
+pub fn LinuxWindow.stroke_rect(lw: LinuxWindow, r: Rect, c: Rgba) needs { Sdl } {
+    let _ = Sdl.set_draw_color(lw.ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.render_rect(lw.ren, r)
+}
+
+pub fn LinuxWindow.draw_line(lw: LinuxWindow, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgba) needs { Sdl } {
+    let _ = Sdl.set_draw_color(lw.ren, c.r, c.g, c.b, c.a)
+    let _ = Sdl.render_line(lw.ren, x1, y1, x2, y2)
+}
+
+pub fn LinuxWindow.draw_droplet(lw: LinuxWindow, x: f32, y: f32, w: f32, h: f32, c: Rgba) needs { Sdl } {
+    if lw.droplet_tex == 0 {
+        lw.fill_rect(Rect { x, y, w, h }, c)
+        return
+    }
+    let _ = Sdl.set_texture_color_mod(lw.droplet_tex, c.r, c.g, c.b)
+    let _ = Sdl.set_texture_alpha_mod(lw.droplet_tex, c.a)
+    let _ = Sdl.render_texture(lw.ren, lw.droplet_tex, 0, Rect { x, y, w, h })
+}
+
+pub fn LinuxWindow.measure_text(lw: LinuxWindow, role: FontRole, text: str) -> f32 {
+    match role {
+        .MonoSm => lw.mono_sm.measure(text)
+        .MonoMd => lw.mono_md.measure(text)
+        .MonoMdBold => lw.mono_md_bold.measure(text)
+        .MonoLg => lw.mono_lg.measure(text)
+        .Display => lw.display.measure(text)
+    }
+}
+
+pub fn LinuxWindow.draw_text(lw: LinuxWindow, role: FontRole, x: f32, y: f32, text: str, c: Rgba) needs { Sdl } {
+    match role {
+        .MonoSm => lw.mono_sm.draw(lw.ren, x, y, text, c)
+        .MonoMd => lw.mono_md.draw(lw.ren, x, y, text, c)
+        .MonoMdBold => lw.mono_md_bold.draw(lw.ren, x, y, text, c)
+        .MonoLg => lw.mono_lg.draw(lw.ren, x, y, text, c)
+        .Display => lw.display.draw(lw.ren, x, y, text, c)
+    }
+}
+
+pub fn LinuxWindow.upload_video_frame(mut lw: LinuxWindow, width: u32, height: u32, format: FrameFormat, data: [u8]) -> bool needs { Sdl } {
+    if width == 0 || height == 0 || lw.ren == 0 {
+        return false
+    }
+    let sdl_fmt: u32 = match format {
+        .Nv12 => SDL_PIXELFORMAT_NV12
+        .Yuv420 => SDL_PIXELFORMAT_IYUV
+        .Rgba => SDL_PIXELFORMAT_RGBA32
+        .Bgra => SDL_PIXELFORMAT_BGRA32
+    }
+    if lw.video_tex == 0 || lw.video_fmt != sdl_fmt || lw.video_w != width || lw.video_h != height {
+        if lw.video_tex != 0 {
+            Sdl.destroy_texture(lw.video_tex)
+            lw.video_tex = 0
+        }
+        let tex = Sdl.create_texture(lw.ren, sdl_fmt, SDL_TEXTUREACCESS_STREAMING, width.to_i32(), height.to_i32())
+        if tex == 0 {
+            return false
+        }
+        let _ = Sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
+        lw.video_tex = tex
+        lw.video_fmt = sdl_fmt
+        lw.video_w = width
+        lw.video_h = height
+    }
+    match format {
+        .Nv12 => {
+            let wu = width.to_u64()
+            let hu = height.to_u64()
+            let y_len = wu * hu
+            let uv_len = wu * (hu / 2)
+            if data.len() < y_len + uv_len {
+                return false
+            }
+            Sdl.update_nv_texture(lw.video_tex, 0, data[0..y_len], width.to_i32(), data[y_len..(y_len + uv_len)], width.to_i32())
+        }
+        .Yuv420 => {
+            let wu = width.to_u64()
+            let hu = height.to_u64()
+            let y_len = wu * hu
+            let uv_len = (wu / 2) * (hu / 2)
+            if data.len() < y_len + uv_len * 2 {
+                return false
+            }
+            let uv_pitch = (width / 2).to_i32()
+            Sdl.update_yuv_texture(
+                lw.video_tex, 0,
+                data[0..y_len], width.to_i32(),
+                data[y_len..(y_len + uv_len)], uv_pitch,
+                data[(y_len + uv_len)..(y_len + uv_len * 2)], uv_pitch
+            )
+        }
+        .Rgba | .Bgra => {
+            let expected = width.to_u64() * height.to_u64() * 4
+            if data.len() < expected {
+                return false
+            }
+            Sdl.update_texture(lw.video_tex, 0, data, (width * 4).to_i32())
+        }
+    }
+}
+
+pub fn LinuxWindow.draw_video_frame(lw: LinuxWindow, dst: Rect) needs { Sdl } {
+    if lw.video_tex != 0 && lw.ren != 0 {
+        let _ = Sdl.render_texture(lw.ren, lw.video_tex, 0, dst)
+    }
+}
+
+pub fn LinuxWindow.clear_video_frame(mut lw: LinuxWindow) {
+    lw.video_w = 0
+    lw.video_h = 0
+}
+
+// ---------------------------------------------------------------------------
+// Linux VAAPI / CPU H.264 Decoder (OS-guarded so Windows builds never link libavcodec!)
+// ---------------------------------------------------------------------------
+
+priv fn av_read_u64(addr: u64) -> u64 needs { MemCpy } {
+    let b: [u8; 8] = [0; 8]
+    let _ = MemCpy.copy_from(mut b, addr, std.ffi.CSize.from_u64(8))
+    let lo = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+    let hi = b[4].to_u64() | (b[5].to_u64() << 8) | (b[6].to_u64() << 16) | (b[7].to_u64() << 24)
+    lo | (hi << 32)
+}
+
+priv fn av_write_u64(addr: u64, val: u64) needs { MemCpy } {
+    let b: [u8; 8] = [
+        (val & 0xff).to_u8(), ((val >> 8) & 0xff).to_u8(), ((val >> 16) & 0xff).to_u8(), ((val >> 24) & 0xff).to_u8(),
+        ((val >> 32) & 0xff).to_u8(), ((val >> 40) & 0xff).to_u8(), ((val >> 48) & 0xff).to_u8(), ((val >> 56) & 0xff).to_u8()
+    ]
+    let _ = MemCpy.copy_to(addr, b, std.ffi.CSize.from_u64(8))
+}
+
+priv fn av_read_i32(addr: u64) -> i32 needs { MemCpy } {
+    let b: [u8; 4] = [0; 4]
+    let _ = MemCpy.copy_from(mut b, addr, std.ffi.CSize.from_u64(4))
+    let v = b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+    v.to_i32()
+}
+
+priv fn av_write_i32(addr: u64, val: i32) needs { MemCpy } {
+    let u = val.to_u32()
+    let b: [u8; 4] = [(u & 0xff).to_u8(), ((u >> 8) & 0xff).to_u8(), ((u >> 16) & 0xff).to_u8(), ((u >> 24) & 0xff).to_u8()]
+    let _ = MemCpy.copy_to(addr, b, std.ffi.CSize.from_u64(4))
+}
+
+pub struct H264Decoder {
+    ctx: u64 = 0
+    pkt: u64 = 0
+    frame: u64 = 0
+    sw_frame: u64 = 0
+    hw_dev: u64 = 0
+    pub using_vaapi: bool = false
+}
+
+pub fn H264Decoder.empty() -> H264Decoder {
+    H264Decoder {}
+}
+
+pub fn H264Decoder.is_open(dec: H264Decoder) -> bool {
+    dec.ctx != 0
+}
+
+priv fn try_create_vaapi_device() -> u64 needs { Av } {
+    let hw: u64 = 0
+    let rc1: i32 = provide { std.mem.Arena } {
+        let cs = try std.ffi.CStr.from_str("/dev/dri/renderD128")
+        match cs {
+            .Ok(c) => Av.hwdevice_ctx_create(mut hw, AV_HWDEVICE_TYPE_VAAPI, .Some(c), 0, 0)
+            .Err(_) => -1
+        }
+    }
+    if rc1 == 0 && hw != 0 {
+        return hw
+    }
+    hw = 0
+    if Av.hwdevice_ctx_create(mut hw, AV_HWDEVICE_TYPE_VAAPI, .None, 0, 0) == 0 && hw != 0 {
+        return hw
+    }
+    0
+}
+
+priv fn linux_h264_open() -> Option<H264Decoder> needs { Av, MemCpy } {
+    Av.log_set_level(AV_LOG_QUIET)
+    let codec = Av.find_decoder(AV_CODEC_ID_H264)
+    if codec == 0 {
+        return .None
+    }
+    let ctx = Av.alloc_context(codec)
+    if ctx == 0 {
+        return .None
+    }
+
+    let cur_flags = av_read_i32(ctx + AV_OFF_CTX_FLAGS)
+    av_write_i32(ctx + AV_OFF_CTX_FLAGS, cur_flags | AV_CODEC_FLAG_LOW_DELAY)
+
+    let hw_dev = try_create_vaapi_device()
+    let using_vaapi = false
+    if hw_dev != 0 {
+        let hw_ref = Av.buffer_ref(hw_dev)
+        if hw_ref != 0 {
+            av_write_u64(ctx + AV_OFF_CTX_HW_DEVICE_CTX, hw_ref)
+            using_vaapi = true
+        }
+    }
+    if !using_vaapi {
+        av_write_i32(ctx + AV_OFF_CTX_THREAD_COUNT, 4)
+        av_write_i32(ctx + AV_OFF_CTX_THREAD_TYPE, FF_THREAD_SLICE)
+    }
+
+    if Av.open2(ctx, codec, 0) < 0 {
+        Av.free_context(mut ctx)
+        if hw_dev != 0 { Av.buffer_unref(mut hw_dev) }
+        return .None
+    }
+
+    let pkt = Av.packet_alloc()
+    let frame = Av.frame_alloc()
+    let sw_frame = Av.frame_alloc()
+    if pkt == 0 || frame == 0 || sw_frame == 0 {
+        if sw_frame != 0 { Av.frame_free(mut sw_frame) }
+        if frame != 0 { Av.frame_free(mut frame) }
+        if pkt != 0 { Av.packet_free(mut pkt) }
+        Av.free_context(mut ctx)
+        if hw_dev != 0 { Av.buffer_unref(mut hw_dev) }
+        return .None
+    }
+
+    .Some(H264Decoder { ctx, pkt, frame, sw_frame, hw_dev, using_vaapi })
+}
+
+pub fn H264Decoder.open() -> Option<H264Decoder> needs { Av, MemCpy } {
+    if std.os.target() is .Windows {
+        .None
+    } else {
+        linux_h264_open()
+    }
+}
+
+priv fn linux_h264_close(mut dec: H264Decoder) needs { Av } {
+    if dec.sw_frame != 0 { Av.frame_free(mut dec.sw_frame) }
+    if dec.frame != 0 { Av.frame_free(mut dec.frame) }
+    if dec.pkt != 0 { Av.packet_free(mut dec.pkt) }
+    if dec.ctx != 0 { Av.free_context(mut dec.ctx) }
+    if dec.hw_dev != 0 { Av.buffer_unref(mut dec.hw_dev) }
+    dec.using_vaapi = false
+}
+
+pub fn H264Decoder.close(mut dec: H264Decoder) needs { Av } {
+    if !(std.os.target() is .Windows) {
+        linux_h264_close(mut dec)
+    }
+}
+
+priv fn copy_plane(src_ptr: u64, src_stride: u64, row_w: u64, rows: u64, mut dst: Vec<u8>, dst_offset: u64) needs { MemCpy } {
+    if src_stride == row_w {
+        let total = row_w * rows
+        let slice = dst.slice_mut(dst_offset, dst_offset + total)
+        let _ = MemCpy.copy_from(mut slice, src_ptr, std.ffi.CSize.from_u64(total))
+        return
+    }
+    for r in 0..rows {
+        let s = src_ptr + r * src_stride
+        let d = dst_offset + r * row_w
+        let slice = dst.slice_mut(d, d + row_w)
+        let _ = MemCpy.copy_from(mut slice, s, std.ffi.CSize.from_u64(row_w))
+    }
+}
+
+priv fn extract_sw_frame_planes(f_ptr: u64, mut out: Vec<u8>) -> Option<(u32, u32, FrameFormat)> needs { MemCpy } {
+    let w = av_read_i32(f_ptr + AV_OFF_FRAME_WIDTH)
+    let h = av_read_i32(f_ptr + AV_OFF_FRAME_HEIGHT)
+    let fmt = av_read_i32(f_ptr + AV_OFF_FRAME_FORMAT)
+    if w <= 0 || h <= 0 || (w % 2) != 0 || (h % 2) != 0 {
+        return .None
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let y_size = wu * hu
+
+    if fmt == AV_PIX_FMT_NV12 {
+        let uv_rows = hu / 2
+        let uv_size = wu * uv_rows
+        let total = y_size + uv_size
+        let y_ptr = av_read_u64(f_ptr + AV_OFF_FRAME_DATA)
+        let uv_ptr = av_read_u64(f_ptr + AV_OFF_FRAME_DATA + 8)
+        let y_stride = av_read_i32(f_ptr + AV_OFF_FRAME_LINESIZE)
+        let uv_stride = av_read_i32(f_ptr + AV_OFF_FRAME_LINESIZE + 4)
+        if y_ptr == 0 || uv_ptr == 0 || y_stride < w || uv_stride < w {
+            return .None
+        }
+        if out.len() != total {
+            out.clear()
+            out.resize_u8(total, 0)
+        }
+        copy_plane(y_ptr, y_stride.to_u64(), wu, hu, mut out, 0)
+        copy_plane(uv_ptr, uv_stride.to_u64(), wu, uv_rows, mut out, y_size)
+        return .Some((w.to_u32(), h.to_u32(), .Nv12))
+    }
+
+    if fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P {
+        let uv_w = wu / 2
+        let uv_h = hu / 2
+        let uv_size = uv_w * uv_h
+        let total = y_size + uv_size * 2
+        let y_ptr = av_read_u64(f_ptr + AV_OFF_FRAME_DATA)
+        let u_ptr = av_read_u64(f_ptr + AV_OFF_FRAME_DATA + 8)
+        let v_ptr = av_read_u64(f_ptr + AV_OFF_FRAME_DATA + 16)
+        let y_stride = av_read_i32(f_ptr + AV_OFF_FRAME_LINESIZE)
+        let u_stride = av_read_i32(f_ptr + AV_OFF_FRAME_LINESIZE + 4)
+        let v_stride = av_read_i32(f_ptr + AV_OFF_FRAME_LINESIZE + 8)
+        if y_ptr == 0 || u_ptr == 0 || v_ptr == 0 || y_stride < w || u_stride < (w / 2) || v_stride < (w / 2) {
+            return .None
+        }
+        if out.len() != total {
+            out.clear()
+            out.resize_u8(total, 0)
+        }
+        copy_plane(y_ptr, y_stride.to_u64(), wu, hu, mut out, 0)
+        copy_plane(u_ptr, u_stride.to_u64(), uv_w, uv_h, mut out, y_size)
+        copy_plane(v_ptr, v_stride.to_u64(), uv_w, uv_h, mut out, y_size + uv_size)
+        return .Some((w.to_u32(), h.to_u32(), .Yuv420))
+    }
+
+    .None
+}
+
+priv fn linux_h264_decode(mut dec: H264Decoder, annexb: [u8], mut out: Vec<u8>) -> Option<(u32, u32, FrameFormat)> needs { Av, MemCpy } {
+    if dec.ctx == 0 || annexb.is_empty() {
+        return .None
+    }
+    let sz = annexb.len()
+    if Av.new_packet(dec.pkt, sz.to_i32()) < 0 {
+        return .None
+    }
+    let pkt_data = av_read_u64(dec.pkt + AV_OFF_PKT_DATA)
+    if pkt_data == 0 {
+        Av.packet_unref(dec.pkt)
+        return .None
+    }
+    let _ = MemCpy.copy_to(pkt_data, annexb, std.ffi.CSize.from_u64(sz))
+    let send_rc = Av.send_packet(dec.ctx, dec.pkt)
+    Av.packet_unref(dec.pkt)
+    if send_rc < 0 {
+        return .None
+    }
+
+    let result: Option<(u32, u32, FrameFormat)> = .None
+    loop {
+        let rc = Av.receive_frame(dec.ctx, dec.frame)
+        if rc < 0 {
+            break
+        }
+        let fmt = av_read_i32(dec.frame + AV_OFF_FRAME_FORMAT)
+        if fmt == AV_PIX_FMT_VAAPI {
+            Av.frame_unref(dec.sw_frame)
+            if Av.hwframe_transfer_data(dec.sw_frame, dec.frame, 0) == 0 {
+                if extract_sw_frame_planes(dec.sw_frame, mut out) is .Some(info) {
+                    result = .Some(info)
+                }
+            }
+            Av.frame_unref(dec.sw_frame)
+        } else if extract_sw_frame_planes(dec.frame, mut out) is .Some(info) {
+            result = .Some(info)
+        }
+        Av.frame_unref(dec.frame)
+    }
+    result
+}
+
+pub fn H264Decoder.decode(mut dec: H264Decoder, annexb: [u8], mut out: Vec<u8>) -> Option<(u32, u32, FrameFormat)> needs { Av, MemCpy } {
+    if std.os.target() is .Windows {
+        .None
+    } else {
+        linux_h264_decode(mut dec, annexb, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood H.264 SPS Parser, Annex-B Splitter, Hyprland IPC & Capture Commands
+// ---------------------------------------------------------------------------
+
+priv struct BitReader {
+    data: Vec<u8>
+    bit_pos: u64 = 0
+}
+
+priv fn BitReader.read_bit(mut br: BitReader) -> Option<u32> {
+    let byte_idx = br.bit_pos >> 3
+    if byte_idx >= br.data.len() {
+        return .None
+    }
+    let shift = 7 - (br.bit_pos & 7)
+    let b = ((br.data[byte_idx].to_u32()) >> shift.to_u32()) & 1
+    br.bit_pos += 1
+    .Some(b)
+}
+
+priv fn BitReader.read_bits(mut br: BitReader, count: u64) -> Option<u32> {
+    let acc: u32 = 0
+    for _ in 0..count {
+        let bit = br.read_bit()?
+        acc = (acc << 1) | bit
+    }
+    .Some(acc)
+}
+
+priv fn BitReader.read_ue(mut br: BitReader) -> Option<u32> {
+    let zeros: u64 = 0
+    loop {
+        let bit = br.read_bit()?
+        if bit == 1 {
+            break
+        }
+        zeros += 1
+        if zeros > 30 {
+            return .None
+        }
+    }
+    if zeros == 0 {
+        return .Some(0)
+    }
+    let suffix = br.read_bits(zeros)?
+    .Some(((1u32 << zeros.to_u32()) - 1) + suffix)
+}
+
+priv fn BitReader.read_se(mut br: BitReader) -> Option<i32> {
+    let code = br.read_ue()?
+    let mag = ((code + 1) >> 1).to_i32()
+    if (code & 1) == 0 { .Some(0 - mag) } else { .Some(mag) }
+}
+
+priv fn skip_scaling_list(mut br: BitReader, size: u64) -> Option<()> {
+    let last_scale: i32 = 8
+    let next_scale: i32 = 8
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = br.read_se()?
+            next_scale = (last_scale + delta + 256) % 256
+        }
+        if next_scale != 0 {
+            last_scale = next_scale
+        }
+    }
+    .Some(())
+}
+
+priv fn is_high_profile(profile_idc: u32) -> bool {
+    profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244
+        || profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118
+        || profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134
+        || profile_idc == 135
+}
+
+/// Parses exact `(width, height)` directly from an H.264 SPS NAL unit in <1us.
+pub fn parse_sps_dimensions(nal: [u8]) -> Option<(u32, u32)> {
+    let len = nal.len()
+    let start: u64 = 0
+    if len >= 4 && nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1 {
+        start = 4
+    } else if len >= 3 && nal[0] == 0 && nal[1] == 0 && nal[2] == 1 {
+        start = 3
+    }
+    if start >= len || (nal[start] & 0x1f) != 7 {
+        return .None
+    }
+
+    let rbsp = Vec.with_capacity<u8>(len - start)
+    let zeros: u32 = 0
+    for i in (start + 1)..len {
+        let b = nal[i]
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        rbsp.push(b)
+        if b == 0 { zeros += 1 } else { zeros = 0 }
+    }
+
+    let br = BitReader { data: move rbsp, bit_pos: 0 }
+    let profile_idc = br.read_bits(8)?
+    let _ = br.read_bits(16)?
+    let _ = br.read_ue()?
+
+    let chroma_format_idc: u32 = 1
+    let separate_colour_plane: u32 = 0
+    if is_high_profile(profile_idc) {
+        chroma_format_idc = br.read_ue()?
+        if chroma_format_idc == 3 {
+            separate_colour_plane = br.read_bit()?
+        }
+        let _ = br.read_ue()?
+        let _ = br.read_ue()?
+        let _ = br.read_bit()?
+        let scaling_present = br.read_bit()?
+        if scaling_present == 1 {
+            let count: u64 = if chroma_format_idc != 3 { 8 } else { 12 }
+            for idx in 0..count {
+                let list_present = br.read_bit()?
+                if list_present == 1 {
+                    let sz: u64 = if idx < 6 { 16 } else { 64 }
+                    skip_scaling_list(mut br, sz)?
+                }
+            }
+        }
+    }
+
+    let _ = br.read_ue()?
+    let poc_type = br.read_ue()?
+    if poc_type == 0 {
+        let _ = br.read_ue()?
+    } else if poc_type == 1 {
+        let _ = br.read_bit()?
+        let _ = br.read_se()?
+        let _ = br.read_se()?
+        let n_ref = br.read_ue()?
+        for _ in 0..n_ref.to_u64() {
+            let _ = br.read_se()?
+        }
+    }
+    let _ = br.read_ue()?
+    let _ = br.read_bit()?
+
+    let pic_w_mbs_m1 = br.read_ue()?
+    let pic_h_map_m1 = br.read_ue()?
+    let frame_mbs_only = br.read_bit()?
+    if frame_mbs_only == 0 {
+        let _ = br.read_bit()?
+    }
+    let _ = br.read_bit()?
+
+    let crop_l: u32 = 0
+    let crop_r: u32 = 0
+    let crop_t: u32 = 0
+    let crop_b: u32 = 0
+    let crop_flag = br.read_bit()?
+    if crop_flag == 1 {
+        crop_l = br.read_ue()?
+        crop_r = br.read_ue()?
+        crop_t = br.read_ue()?
+        crop_b = br.read_ue()?
+    }
+
+    let raw_w = (pic_w_mbs_m1 + 1) * 16
+    let raw_h = (2 - frame_mbs_only) * (pic_h_map_m1 + 1) * 16
+    let sub_w: u32 = if chroma_format_idc == 1 || chroma_format_idc == 2 { 2 } else { 1 }
+    let sub_h: u32 = if chroma_format_idc == 1 { 2 } else { 1 }
+    let unit_x: u32 = if separate_colour_plane == 1 || chroma_format_idc == 0 { 1 } else { sub_w }
+    let unit_y: u32 = if separate_colour_plane == 1 || chroma_format_idc == 0 {
+        2 - frame_mbs_only
+    } else {
+        sub_h * (2 - frame_mbs_only)
+    }
+
+    let crop_x = (crop_l + crop_r) * unit_x
+    let crop_y = (crop_t + crop_b) * unit_y
+    if crop_x >= raw_w || crop_y >= raw_h {
+        return .None
+    }
+    .Some((raw_w - crop_x, raw_h - crop_y))
+}
+
+pub struct H264Splitter {
+    pub sps: Vec<u8> = []
+    pub pps: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+pub fn H264Splitter.new() -> H264Splitter {
+    H264Splitter {}
+}
+
+@derive(Copy, Eq)
+pub enum H264ExtractMeta {
+    NeedMore { discard_prefix: u64 }
+    Ready { is_key: bool, consumed: u64 }
+}
+
+priv fn find_start_code(buf: [u8], from: u64) -> Option<(u64, u64)> {
+    let len = buf.len()
+    if len < 4 || from + 3 > len {
+        return .None
+    }
+    let i = from + 2
+    while i < len {
+        let b = buf[i]
+        if b == 1 {
+            if buf[i - 1] == 0 && buf[i - 2] == 0 {
+                if i >= from + 3 && buf[i - 3] == 0 {
+                    return .Some((i - 3, 4))
+                }
+                return .Some((i - 2, 3))
+            }
+            i += 3
+        } else if b == 0 {
+            i += 1
+        } else {
+            i += 3
+        }
+    }
+    .None
+}
+
+pub fn H264Splitter.extract_into(mut sp: H264Splitter, buf: [u8], mut out: std.bytes.Bytes) -> H264ExtractMeta {
+    let len = buf.len()
+    if len < 5 {
+        return .NeedMore { discard_prefix: 0 }
+    }
+    let first_opt = find_start_code(buf, 0)
+    let .Some((first_pos, first_sc)) = first_opt else {
+        let drop: u64 = if len > 3 { len - 3 } else { 0 }
+        return .NeedMore { discard_prefix: drop }
+    }
+
+    let cur_pos = first_pos
+    let cur_sc = first_sc
+    let has_vcl = false
+    let is_key = false
+    let has_sps = false
+    let has_pps = false
+    let au_end: u64 = 0
+
+    loop {
+        let nal_hdr_pos = cur_pos + cur_sc
+        if nal_hdr_pos >= len {
+            return .NeedMore { discard_prefix: first_pos }
+        }
+        let nal_type = buf[nal_hdr_pos] & 0x1f
+        let starts_new_au = nal_type == 1 || nal_type == 5 || nal_type == 6 || nal_type == 7 || nal_type == 8 || nal_type == 9
+        if has_vcl && starts_new_au {
+            au_end = cur_pos
+            break
+        }
+
+        let next_opt = find_start_code(buf, nal_hdr_pos + 1)
+        let .Some((next_pos, next_sc)) = next_opt else {
+            return .NeedMore { discard_prefix: first_pos }
+        }
+
+        if nal_type == 7 {
+            let nal_slice = buf[cur_pos..next_pos]
+            let sps_b = std.bytes.Bytes.with_capacity(nal_slice.len())
+            sps_b.push_bytes(nal_slice)
+            sp.sps = std.bytes.Bytes.into_vec(move sps_b)
+            if parse_sps_dimensions(nal_slice) is .Some((w, h)) {
+                sp.width = w
+                sp.height = h
+            }
+            has_sps = true
+        } else if nal_type == 8 {
+            let nal_slice = buf[cur_pos..next_pos]
+            let pps_b = std.bytes.Bytes.with_capacity(nal_slice.len())
+            pps_b.push_bytes(nal_slice)
+            sp.pps = std.bytes.Bytes.into_vec(move pps_b)
+            has_pps = true
+        } else if nal_type == 5 {
+            has_vcl = true
+            is_key = true
+        } else if nal_type == 1 {
+            has_vcl = true
+        }
+
+        cur_pos = next_pos
+        cur_sc = next_sc
+    }
+
+    if is_key {
+        if !has_sps && !sp.sps.is_empty() {
+            out.push_bytes(sp.sps)
+        }
+        if !has_pps && !sp.pps.is_empty() {
+            out.push_bytes(sp.pps)
+        }
+    }
+
+    let emit_pos = first_pos
+    let emit_sc = first_sc
+    while emit_pos < au_end {
+        let hdr = emit_pos + emit_sc
+        let nal_type = buf[hdr] & 0x1f
+        let next_opt = find_start_code(buf, hdr + 1)
+        let next_pos: u64 = match next_opt {
+            .Some((np, _)) => if np < au_end { np } else { au_end }
+            .None => au_end
+        }
+        let next_sc: u64 = match next_opt {
+            .Some((_, sc)) => sc
+            .None => 0
+        }
+        if nal_type != 12 {
+            out.push_bytes(buf[emit_pos..next_pos])
+        }
+        emit_pos = next_pos
+        emit_sc = next_sc
+    }
+
+    .Ready { is_key, consumed: au_end }
+}
+
+/// Parses JSON output from Hyprland `j/clients` into a sorted list of visible windows.
+pub fn parse_hyprland_clients(json_bytes: [u8]) -> Vec<WindowEntry> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_bytes)
+    let out = Vec.new<WindowEntry>()
+    loop {
+        let next = cur.next_elem()?
+        let .Some(elem) = next else {
+            break
+        }
+        let mapped = elem.bool_or("mapped", true)?
+        let hidden = elem.bool_or("hidden", false)?
+        if !mapped || hidden {
+            continue
+        }
+        let address = elem.str_or("address", "")?
+        let class_name = elem.str_or("class", "")?
+        let title = elem.str_or("title", "")?
+
+        let x: i64 = 0
+        let y: i64 = 0
+        if elem.opt_field("at")? is .Some(at_cur) {
+            if (try at_cur.index(0)) is .Ok(c0) { x = (try c0.as_i64()).ok() ?? 0 }
+            if (try at_cur.index(1)) is .Ok(c1) { y = (try c1.as_i64()).ok() ?? 0 }
+        }
+        let w: i64 = 0
+        let h: i64 = 0
+        if elem.opt_field("size")? is .Some(sz_cur) {
+            if (try sz_cur.index(0)) is .Ok(c0) { w = (try c0.as_i64()).ok() ?? 0 }
+            if (try sz_cur.index(1)) is .Ok(c1) { h = (try c1.as_i64()).ok() ?? 0 }
+        }
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let workspace_id: i64 = 0
+        if elem.opt_field("workspace")? is .Some(ws_cur) {
+            workspace_id = ws_cur.i64_or("id", 0)?
+        }
+        if title.starts_with("ShareBlood") {
+            continue
+        }
+        out.push(WindowEntry { address, hwnd: 0, class_name, title, x, y, w, h, workspace_id })
+    }
+
+    out.sort_by { a, b =>
+        let ws_cmp = a.workspace_id.cmp(b.workspace_id)
+        if ws_cmp is .Equal { a.class_name.cmp(b.class_name) } else { ws_cmp }
+    }
+    out
+}
+
+priv fn query_hyprland_ipc(runtime_dir: Option<str>, sig: Option<str>) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Unix } {
+    let .Some(rdir) = runtime_dir else { return .None }
+    let .Some(hsig) = sig else { return .None }
+    if rdir.is_empty() || hsig.is_empty() {
+        return .None
+    }
+    let sock_path = "$rdir/hypr/$hsig/.socket.sock"
+    let fd_res = try std.sys.Unix.connect(sock_path)
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("j/clients")
+    if (try protocol.write_all(fd, req)).is_err() {
+        return .None
+    }
+    let resp = std.bytes.Bytes.with_capacity(16384)
+    loop {
+        let got_res = try std.sys.Net.recv_upto(fd, mut resp, 32768)
+        match move got_res {
+            .Ok(0) => break
+            .Ok(_) => {
+                if resp.len() > 2_000_000 { break }
+            }
+            .Err(_) => return .None
+        }
+    }
+    if resp.is_empty() {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move resp))
+}
+
+pub fn list_open_windows(runtime_dir: Option<str>, sig: Option<str>) -> Vec<WindowEntry> needs { std.sys.Net, std.sys.Process, std.sys.Unix } {
+    if query_hyprland_ipc(runtime_dir, sig) is .Some(ipc_bytes) {
+        let parsed = try parse_hyprland_clients(ipc_bytes)
+        if parsed is .Ok(list) {
+            return list
+        }
+    }
+    let cmd = std.sys.Command {
+        program: "hyprctl"
+        args: ["clients", "-j"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2_000_000_000
+    }
+    let out_res = try std.sys.run_bytes(cmd, 2_000_000)
+    let out = match move out_res {
+        .Ok(o) => o
+        .Err(_) => return []
+    }
+    if !(out.status is .Code { code: 0 }) || out.stdout.is_empty() {
+        return []
+    }
+    let parsed = try parse_hyprland_clients(out.stdout)
+    match move parsed {
+        .Ok(list) => list
+        .Err(_) => []
+    }
+}
+
+priv fn max_width_for_quality(quality: u8) -> str {
+    if quality == QUALITY_FAST { "960" }
+    else if quality == QUALITY_HIGH { "1600" }
+    else if quality == QUALITY_NATIVE { "" }
+    else { "1280" }
+}
+
+pub fn build_capture_command(quality: u8, target: CaptureTarget, wayland_display: Option<str>, x11_display: Option<str>) -> std.sys.Command {
+    let prof = capture_profile(quality)
+    if wayland_display is .Some(wd) && !wd.is_empty() {
+        let args: Vec<str> = []
+        if target is .Window { entry } {
+            args.push("-g")
+            args.push(entry.grim_geometry())
+        }
+        args.push("-s")
+        args.push(prof.scale_str)
+        args.push("-t")
+        args.push("jpeg")
+        args.push("-q")
+        args.push(prof.jpeg_q_str)
+        args.push("-c")
+        args.push("-")
+        return std.sys.Command {
+            program: "grim", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 4_000_000_000
+        }
+    }
+    let disp = if x11_display is .Some(d) && !d.is_empty() { d.clone() } else { ":0" }
+    let args: Vec<str> = ["-loglevel", "error", "-f", "x11grab"]
+    if target is .Window { entry } {
+        let rx: i64 = if entry.x < 0 { 0 } else { entry.x }
+        let ry: i64 = if entry.y < 0 { 0 } else { entry.y }
+        args.push("-video_size")
+        args.push("${entry.w}x${entry.h}")
+        args.push("-i")
+        args.push("$disp+$rx,$ry")
+    } else {
+        args.push("-i")
+        args.push(disp)
+    }
+    args.push("-vframes")
+    args.push("1")
+    args.push("-q:v")
+    args.push(prof.ffmpeg_q)
+    args.push("-f")
+    args.push("image2pipe")
+    args.push("-vcodec")
+    args.push("mjpeg")
+    args.push("-")
+    std.sys.Command { program: "ffmpeg", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 4_000_000_000 }
+}
+
+pub fn build_h264_stream_command(
+    quality: u8,
+    target_fps: u8,
+    target: CaptureTarget,
+    wayland_display: Option<str>,
+    x11_display: Option<str>
+) -> std.sys.Command {
+    let prof = capture_profile(quality)
+    let fps = normalize_target_fps(target_fps)
+    let fps_str = if fps == FPS_60 { "60" } else { "30" }
+    let kbps = if fps == FPS_60 { prof.stream_kbps_60 } else { prof.stream_kbps_30 }
+    let max_w = max_width_for_quality(quality)
+
+    if wayland_display is .Some(wd) && !wd.is_empty() {
+        let gsr_target = match target {
+            .FullScreen => "screen"
+            .Window { entry } => entry.region_spec()
+            .Portal => "portal"
+        }
+        let args: Vec<str> = ["-w", gsr_target, "-cursor", "yes", "-f", fps_str]
+        if target is .FullScreen && !prof.stream_size.is_empty() {
+            args.push("-s")
+            args.push(prof.stream_size)
+        }
+        args.push("-c")
+        args.push("h264")
+        args.push("-k")
+        args.push("h264")
+        args.push("-bm")
+        args.push("cbr")
+        args.push("-q")
+        args.push(kbps)
+        args.push("-keyint")
+        args.push("1")
+        args.push("-v")
+        args.push("no")
+        args.push("-o")
+        args.push("/dev/stdout")
+        return std.sys.Command { program: "gpu-screen-recorder", args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    }
+
+    let disp = if x11_display is .Some(d) && !d.is_empty() { d.clone() } else { ":0" }
+    let args: Vec<str> = ["-loglevel", "error", "-fflags", "nobuffer", "-f", "x11grab", "-framerate", fps_str.clone()]
+    if target is .Window { entry } {
+        let rx: i64 = if entry.x < 0 { 0 } else { entry.x }
+        let ry: i64 = if entry.y < 0 { 0 } else { entry.y }
+        args.push("-video_size")
+        args.push("${entry.w}x${entry.h}")
+        args.push("-i")
+        args.push("$disp+$rx,$ry")
+        if !max_w.is_empty() {
+            args.push("-vf")
+            args.push("scale='min($max_w,iw)':-2")
+        }
+    } else {
+        args.push("-i")
+        args.push(disp)
+        if !prof.stream_size.is_empty() {
+            args.push("-vf")
+            args.push("scale=${prof.stream_size}")
+        }
+    }
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("ultrafast")
+    args.push("-tune")
+    args.push("zerolatency")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    args.push("-g")
+    args.push(fps_str)
+    args.push("-f")
+    args.push("h264")
+    args.push("pipe:1")
+    std.sys.Command { program: "ffmpeg", args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+}
+
+pub fn build_stream_command(
+    quality: u8,
+    target_fps: u8,
+    target: CaptureTarget,
+    wayland_display: Option<str>,
+    x11_display: Option<str>
+) -> std.sys.Command {
+    let prof = capture_profile(quality)
+    let fps = normalize_target_fps(target_fps)
+    let fps_str = if fps == FPS_60 { "60" } else { "30" }
+    let kbps = if fps == FPS_60 { prof.stream_kbps_60 } else { prof.stream_kbps_30 }
+    let max_w = max_width_for_quality(quality)
+
+    if wayland_display is .Some(wd) && !wd.is_empty() {
+        let gsr_target = match target {
+            .FullScreen => "screen"
+            .Window { entry } => entry.region_spec()
+            .Portal => "portal"
+        }
+        let size_flag = if target is .FullScreen && !prof.stream_size.is_empty() { " -s ${prof.stream_size}" } else { "" }
+        let ff_vf = if !(target is .FullScreen) && !max_w.is_empty() { " -vf \"scale='min($max_w,iw)':-2\"" } else { "" }
+        let script = "exec gpu-screen-recorder -w $gsr_target -cursor yes -f $fps_str$size_flag -c flv -k h264 -bm cbr -q $kbps -keyint 1 -o /dev/stdout 2>/dev/null | exec ffmpeg -loglevel error -fflags nobuffer -flags low_delay -analyzeduration 100000 -probesize 32768 -f flv -i pipe:0$ff_vf -f image2pipe -vcodec mjpeg -q:v ${prof.ffmpeg_q} pipe:1"
+        return std.sys.Command { program: "sh", args: ["-c", script], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    }
+    let disp = if x11_display is .Some(d) && !d.is_empty() { d.clone() } else { ":0" }
+    let args: Vec<str> = ["-loglevel", "error", "-fflags", "nobuffer", "-f", "x11grab", "-framerate", fps_str.clone()]
+    if target is .Window { entry } {
+        let rx: i64 = if entry.x < 0 { 0 } else { entry.x }
+        let ry: i64 = if entry.y < 0 { 0 } else { entry.y }
+        args.push("-video_size")
+        args.push("${entry.w}x${entry.h}")
+        args.push("-i")
+        args.push("$disp+$rx,$ry")
+        if !max_w.is_empty() {
+            args.push("-vf")
+            args.push("scale='min($max_w,iw)':-2")
+        }
+    } else {
+        args.push("-i")
+        args.push(disp)
+        if !prof.stream_size.is_empty() {
+            args.push("-vf")
+            args.push("scale=${prof.stream_size}")
+        }
+    }
+    args.push("-f")
+    args.push("image2pipe")
+    args.push("-vcodec")
+    args.push("mjpeg")
+    args.push("-q:v")
+    args.push(prof.ffmpeg_q)
+    args.push("pipe:1")
+    std.sys.Command { program: "ffmpeg", args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+}
+
+pub fn capture_screen_jpeg(quality: u8, target: CaptureTarget, disp: DisplayEnv) -> Vec<u8> needs { std.sys.Process } fails { CaptureError } {
+    let cmd = build_capture_command(quality, target, disp.wayland, disp.x11)
+    let out = std.sys.run_bytes(cmd, MAX_CAPTURE_BYTES) catch {
+        std.sys.IoError { .. } => fail CaptureError { message: "Falha ao executar grim/ffmpeg para capturar a tela" }
+    }
+    if out.timed_out {
+        fail CaptureError { message: "Captura de tela excedeu o tempo limite" }
+    }
+    match out.status {
+        .Code { code: 0 } => {
+            if out.stdout.is_empty() { fail CaptureError { message: "Captura retornou imagem vazia" } }
+            out.stdout
+        }
+        _ => fail CaptureError { message: "Erro no capturador de tela (grim/ffmpeg)" }
+    }
+}
+
+pub fn jpeg_dimensions(buf: [u8]) -> Option<(u32, u32)> {
+    let len = buf.len()
+    if len < 4 || buf[0] != 0xff || buf[1] != 0xd8 {
+        return .None
+    }
+    let pos: u64 = 2
+    while pos + 1 < len {
+        if buf[pos] != 0xff { pos += 1; continue }
+        while pos < len && buf[pos] == 0xff { pos += 1 }
+        if pos >= len { return .None }
+        let marker = buf[pos]
+        pos += 1
+        if marker == 0xd9 || marker == 0xda { return .None }
+        if marker == 0x00 || marker == 0x01 || marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if pos + 2 > len { return .None }
+        let seg_len = (buf[pos].to_u64() << 8) | buf[pos + 1].to_u64()
+        if seg_len < 2 || pos + seg_len > len { return .None }
+        let is_sof = (marker >= 0xc0 && marker <= 0xc3)
+            || (marker >= 0xc5 && marker <= 0xc7)
+            || (marker >= 0xc9 && marker <= 0xcb)
+            || (marker >= 0xcd && marker <= 0xcf)
+        if is_sof && seg_len >= 7 {
+            let h = (buf[pos + 3].to_u32() << 8) | buf[pos + 4].to_u32()
+            let w = (buf[pos + 5].to_u32() << 8) | buf[pos + 6].to_u32()
+            if w > 0 && h > 0 { return .Some((w, h)) }
+            return .None
+        }
+        pos += seg_len
+    }
+    .None
+}
+
+pub enum MjpegExtract {
+    NeedMore { discard_prefix: u64 }
+    Frame { start: u64, end: u64 }
+}
+
+pub fn find_mjpeg_frame(buf: [u8]) -> MjpegExtract {
+    let len = buf.len()
+    if len < 4 { return .NeedMore { discard_prefix: 0 } }
+    let soi: u64 = len
+    for i in 0..(len - 1) {
+        if buf[i] == 0xff && buf[i + 1] == 0xd8 { soi = i; break }
+    }
+    if soi == len {
+        let drop: u64 = if len > 1 { len - 1 } else { 0 }
+        return .NeedMore { discard_prefix: drop }
+    }
+    let pos: u64 = soi + 2
+    loop {
+        if pos + 1 >= len { return .NeedMore { discard_prefix: soi } }
+        if buf[pos] != 0xff { pos += 1; continue }
+        while pos < len && buf[pos] == 0xff { pos += 1 }
+        if pos >= len { return .NeedMore { discard_prefix: soi } }
+        let marker = buf[pos]
+        pos += 1
+        if marker == 0xd9 { return .Frame { start: soi, end: pos } }
+        if marker == 0x00 || marker == 0x01 || marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if marker == 0xda {
+            if pos + 2 > len { return .NeedMore { discard_prefix: soi } }
+            let seg_len = (buf[pos].to_u64() << 8) | buf[pos + 1].to_u64()
+            if seg_len < 2 || pos + seg_len > len { return .NeedMore { discard_prefix: soi } }
+            pos += seg_len
+            while pos + 1 < len {
+                if buf[pos] == 0xff {
+                    let next_b = buf[pos + 1]
+                    if next_b == 0xd9 { return .Frame { start: soi, end: pos + 2 } }
+                    if next_b == 0x00 || (next_b >= 0xd0 && next_b <= 0xd7) { pos += 2; continue }
+                    if next_b == 0xff { pos += 1; continue }
+                    break
+                }
+                pos += 1
+            }
+            if pos + 1 >= len { return .NeedMore { discard_prefix: soi } }
+            continue
+        }
+        if pos + 2 > len { return .NeedMore { discard_prefix: soi } }
+        let seg_len = (buf[pos].to_u64() << 8) | buf[pos + 1].to_u64()
+        if seg_len < 2 || pos + seg_len > len { return .NeedMore { discard_prefix: soi } }
+        pos += seg_len
+    }
+}
+
+pub fn decode_jpeg_frame(jpeg_bytes: [u8], mut rgba_out: Vec<u8>) -> (u32, u32) fails { image.Error } {
+    rgba_out.clear()
+    image.decode_jpeg_into(jpeg_bytes, image.Caps.default(), image.JpegOptions {}, mut rgba_out)?
+}
