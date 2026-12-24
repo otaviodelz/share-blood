@@ -1,0 +1,193 @@
+namespace protocol
+
+// 100% Pure-Blood Stereo 48 kHz IMA-ADPCM audio codec for low-latency UDP game/video streaming.
+//
+// Each 20 ms stereo packet (960 stereo frames = 3840 bytes raw S16LE PCM) encodes into
+// a self-contained 967-byte packet (~386 kbps, 4:1 compression) that fits in a single UDP datagram.
+// Because every packet carries its own initial (predictor, step_index) state for L & R,
+// losing a UDP packet never causes decoder drift or desync.
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48000
+pub const AUDIO_CHANNELS: u8 = 2
+pub const AUDIO_FRAME_SAMPLES: u64 = 960
+pub const AUDIO_PCM_FRAME_BYTES: u64 = 3840
+pub const AUDIO_ADPCM_HDR_LEN: u64 = 8
+
+priv const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+]
+
+priv const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+]
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn read_s16_le(b: [u8], at: u64) -> i32 {
+    let raw = b[at].to_u16() | (b[at + 1].to_u16() << 8)
+    raw.to_i16().to_i32()
+}
+
+priv fn push_s16_le(mut out: Vec<u8>, sample: i32) {
+    let u = clamp_i32(sample, -32768, 32767).to_i16().to_u16()
+    out.push((u & 0xff).to_u8())
+    out.push(((u >> 8) & 0xff).to_u8())
+}
+
+priv fn encode_nibble(sample: i32, mut pred: i32, mut idx: i32) -> u8 {
+    let step = IMA_STEP_TABLE[idx.to_u64()]
+    let diff = sample - pred
+    let code: i32 = 0
+    let abs_diff = if diff < 0 {
+        code = 8
+        0 - diff
+    } else {
+        diff
+    }
+
+    let delta = step >> 3
+    let rem = abs_diff
+    if rem >= step {
+        code = code | 4
+        rem -= step
+        delta += step
+    }
+    let half = step >> 1
+    if rem >= half {
+        code = code | 2
+        rem -= half
+        delta += half
+    }
+    let quarter = step >> 2
+    if rem >= quarter {
+        code = code | 1
+        delta += quarter
+    }
+
+    if (code & 8) != 0 {
+        pred = clamp_i32(pred - delta, -32768, 32767)
+    } else {
+        pred = clamp_i32(pred + delta, -32768, 32767)
+    }
+    idx = clamp_i32(idx + IMA_INDEX_TABLE[(code & 15).to_u64()], 0, 88)
+    (code & 15).to_u8()
+}
+
+priv fn decode_nibble(nibble: u8, mut pred: i32, mut idx: i32) -> i32 {
+    let code = (nibble & 15).to_i32()
+    let step = IMA_STEP_TABLE[idx.to_u64()]
+    let delta = step >> 3
+    if (code & 4) != 0 { delta += step }
+    if (code & 2) != 0 { delta += step >> 1 }
+    if (code & 1) != 0 { delta += step >> 2 }
+
+    if (code & 8) != 0 {
+        pred = clamp_i32(pred - delta, -32768, 32767)
+    } else {
+        pred = clamp_i32(pred + delta, -32768, 32767)
+    }
+    idx = clamp_i32(idx + IMA_INDEX_TABLE[(code & 15).to_u64()], 0, 88)
+    pred
+}
+
+/// Returns `true` if all stereo S16LE samples in `pcm` are effectively silent (`|s| <= 6`).
+pub fn pcm_is_silent(pcm: [u8]) -> bool {
+    let n = pcm.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let s = read_s16_le(pcm, i)
+        if s > 6 || s < -6 {
+            return false
+        }
+        i += 2
+    }
+    true
+}
+
+/// Encodes interleaved stereo S16LE PCM (`4 * num_frames` bytes) into a self-contained
+/// IMA-ADPCM block appended to `out` (8-byte L/R state header + `num_frames - 1` nibble bytes).
+/// Returns number of bytes appended (0 if input has fewer than 4 bytes).
+pub fn encode_adpcm_stereo_into(pcm_s16le: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let num_frames = pcm_s16le.len() / 4
+    if num_frames == 0 {
+        return 0
+    }
+    let start_len = out.len()
+    let l_pred = read_s16_le(pcm_s16le, 0)
+    let r_pred = read_s16_le(pcm_s16le, 2)
+    let l_idx: i32 = 0
+    let r_idx: i32 = 0
+
+    // Pick a good starting step index from the delta to sample 1 (reduces attack transient error).
+    if num_frames > 1 {
+        let dl = read_s16_le(pcm_s16le, 4) - l_pred
+        let dr = read_s16_le(pcm_s16le, 6) - r_pred
+        let adl = if dl < 0 { 0 - dl } else { dl }
+        let adr = if dr < 0 { 0 - dr } else { dr }
+        let k: i32 = 0
+        while k < 88 && IMA_STEP_TABLE[k.to_u64()] < adl { k += 1 }
+        l_idx = k
+        let kr: i32 = 0
+        while kr < 88 && IMA_STEP_TABLE[kr.to_u64()] < adr { kr += 1 }
+        r_idx = kr
+    }
+
+    // 8-byte self-contained header: L(pred_le:2, idx:1, pad:1), R(pred_le:2, idx:1, pad:1)
+    out.push_u16_le(l_pred.to_i16().to_u16())
+    out.push_byte(l_idx.to_u8())
+    out.push_byte(0)
+    out.push_u16_le(r_pred.to_i16().to_u16())
+    out.push_byte(r_idx.to_u8())
+    out.push_byte(0)
+
+    for f in 1u64..num_frames {
+        let off = f * 4
+        let ls = read_s16_le(pcm_s16le, off)
+        let rs = read_s16_le(pcm_s16le, off + 2)
+        let ln = encode_nibble(ls, mut l_pred, mut l_idx)
+        let rn = encode_nibble(rs, mut r_pred, mut r_idx)
+        out.push_byte(ln | (rn << 4))
+    }
+
+    out.len() - start_len
+}
+
+/// Decodes a self-contained stereo IMA-ADPCM block into interleaved S16LE PCM in `pcm_out`.
+/// Clears `pcm_out` first and returns `true` on success.
+pub fn decode_adpcm_stereo_into(adpcm: [u8], mut pcm_out: Vec<u8>) -> bool {
+    if adpcm.len() < AUDIO_ADPCM_HDR_LEN {
+        return false
+    }
+    let l_pred = read_s16_le(adpcm, 0)
+    let l_idx = clamp_i32(adpcm[2].to_i32(), 0, 88)
+    let r_pred = read_s16_le(adpcm, 4)
+    let r_idx = clamp_i32(adpcm[6].to_i32(), 0, 88)
+
+    let nib_bytes = adpcm.len() - AUDIO_ADPCM_HDR_LEN
+    pcm_out.clear()
+
+    // Emit initial stereo sample frame directly from header.
+    push_s16_le(mut pcm_out, l_pred)
+    push_s16_le(mut pcm_out, r_pred)
+
+    for i in 0u64..nib_bytes {
+        let packed = adpcm[AUDIO_ADPCM_HDR_LEN + i]
+        let ls = decode_nibble(packed & 0x0f, mut l_pred, mut l_idx)
+        let rs = decode_nibble((packed >> 4) & 0x0f, mut r_pred, mut r_idx)
+        push_s16_le(mut pcm_out, ls)
+        push_s16_le(mut pcm_out, rs)
+    }
+
+    true
+}

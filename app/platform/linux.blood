@@ -7,7 +7,10 @@ namespace app
 // - Window discovery: direct Hyprland Unix IPC socket (+ `hyprctl` fallback)
 // - Screen/Window capture: `gpu-screen-recorder`, `grim`, `x11grab`
 
+priv const SDL_INIT_AUDIO: u32 = 0x10
 priv const SDL_INIT_VIDEO: u32 = 0x20
+priv const SDL_AUDIO_S16LE: u32 = 0x8010
+priv const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffffffff
 priv const SDL_WINDOW_RESIZABLE: u64 = 0x20
 priv const SDL_PIXELFORMAT_RGBA32: u32 = 0x16762004
 priv const SDL_PIXELFORMAT_BGRA32: u32 = 0x16362004
@@ -156,6 +159,88 @@ pub extern service Sdl {
     fn strlcpy(@ptr mut dst: [u8], src: u64, maxlen: std.ffi.CSize) -> std.ffi.CSize = "SDL_strlcpy"
     fn memcpy(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy"
     fn free_ptr(ptr: u64) = "SDL_free"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SdlAudioSpec {
+    pub format: u32
+    pub channels: i32
+    pub freq: i32
+}
+
+@target(os: "linux")
+pub shareable extern service SdlAudio {
+    fn open_device_stream(dev_id: u32, spec: SdlAudioSpec, cb: u64, userdata: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn resume_device(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn put_data(stream: u64, @ptr buf: [u8], len: i32) -> bool = "SDL_PutAudioStreamData"
+    fn get_queued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn clear(stream: u64) -> bool = "SDL_ClearAudioStream"
+    fn destroy(stream: u64) = "SDL_DestroyAudioStream"
+}
+
+pub struct LinuxAudioOut {
+    stream: u64 = 0
+}
+
+pub fn LinuxAudioOut.empty() -> LinuxAudioOut {
+    LinuxAudioOut { stream: 0 }
+}
+
+pub fn LinuxAudioOut.open() -> LinuxAudioOut needs { SdlAudio } {
+    let spec = SdlAudioSpec {
+        format: SDL_AUDIO_S16LE
+        channels: 2
+        freq: 48000
+    }
+    let st = SdlAudio.open_device_stream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, spec, 0, 0)
+    if st != 0 {
+        let _ = SdlAudio.resume_device(st)
+    }
+    LinuxAudioOut { stream: st }
+}
+
+pub fn LinuxAudioOut.write_pcm(ao: LinuxAudioOut, pcm: [u8]) needs { SdlAudio } {
+    if ao.stream == 0 || pcm.is_empty() {
+        return
+    }
+    // Cap jitter buffer at 100ms (19200 bytes @ 48kHz stereo S16LE) so audio stays tightly synced to video.
+    if SdlAudio.get_queued(ao.stream) > 19200 {
+        let _ = SdlAudio.clear(ao.stream)
+    }
+    let _ = SdlAudio.put_data(ao.stream, pcm, pcm.len().to_i32())
+}
+
+pub fn LinuxAudioOut.clear(ao: LinuxAudioOut) needs { SdlAudio } {
+    if ao.stream != 0 {
+        let _ = SdlAudio.clear(ao.stream)
+    }
+}
+
+pub fn LinuxAudioOut.close(mut ao: LinuxAudioOut) needs { SdlAudio } {
+    if ao.stream != 0 {
+        SdlAudio.destroy(ao.stream)
+        ao.stream = 0
+    }
+}
+
+/// Builds the PipeWire/PulseAudio default output monitor capture command (raw 48kHz stereo S16LE).
+pub fn build_linux_audio_capture_command() -> std.sys.Command {
+    std.sys.Command {
+        program: "parec"
+        args: [
+            "--device=@DEFAULT_MONITOR@",
+            "--raw",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--latency-msec=20"
+        ]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 0
+    }
 }
 
 @target(os: "linux")
@@ -530,9 +615,11 @@ pub fn LinuxWindow.empty() -> LinuxWindow {
 }
 
 pub fn LinuxWindow.open(title: str, w: i32, h: i32) -> Option<LinuxWindow> needs { Ft, Sdl, std.sys.Stdio } {
-    if !Sdl.init(SDL_INIT_VIDEO) {
-        std.sys.Stdio.eprintln("Falha ao inicializar SDL3 video")
-        return .None
+    if !Sdl.init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) {
+        if !Sdl.init(SDL_INIT_VIDEO) {
+            std.sys.Stdio.eprintln("Falha ao inicializar SDL3 video")
+            return .None
+        }
     }
     let win: u64 = provide { std.mem.Arena } {
         let title_cs = try std.ffi.CStr.from_str(title)

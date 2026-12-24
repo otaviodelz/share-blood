@@ -125,6 +125,19 @@ priv fn udp_relay_loop(
                                 }
                             }
                         }
+                        .Audio { meta, payload_offset } => {
+                            let payload_view = rx.view_range(payload_offset, rx.len())
+                            let targets = Shared.with_mutex(hub) { mut h =>
+                                h.ingest_udp_audio(meta.token, meta, payload_view)
+                            }
+                            if !targets.is_empty() {
+                                rx.put_u64_be(4, 0)
+                                let fwd_view = rx.view_of()
+                                for target_addr in targets {
+                                    let _ = try std.sys.Net.send_to(udp_fd, target_addr, fwd_view)
+                                }
+                            }
+                        }
                         _ => ()
                     }
                 }
@@ -274,6 +287,18 @@ priv fn handle_host_session(
                                 }
                             }
                         }
+                        .Audio { seq, sample_rate, channels, codec, data } => {
+                            let abuf = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + 14 + data.len())
+                            protocol.encode_audio_raw(seq, sample_rate, channels, codec, data, mut abuf)
+                            let pkt = std.bytes.Bytes.into_vec(move abuf)
+                            let ok = Shared.with_mutex(hub) { mut h =>
+                                h.publish_audio(code, move pkt)
+                            }
+                            if !ok {
+                                closed = true
+                                break
+                            }
+                        }
                         .Ping { nonce } => {
                             if !send_msg_nb(fd, .Pong { nonce }, mut scratch) {
                                 closed = true
@@ -389,6 +414,7 @@ priv fn handle_viewer_session(
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
     let last_seq: u64 = 0
+    let last_audio_seq: u64 = 0
     let last_viewers: u32 = initial_viewers
     let keepalive_ticks: u64 = 0
 
@@ -428,6 +454,26 @@ priv fn handle_viewer_session(
 
         let using_udp = Shared.with_mutex(hub) { mut h =>
             h.viewer_has_udp(code, viewer_token)
+        }
+        if !using_udp {
+            let audio_opt = Shared.with_mutex(hub) { mut h =>
+                h.poll_viewer_audio(code, last_audio_seq)
+            }
+            match move audio_opt {
+                .Some((aseq, apkt)) => {
+                    last_audio_seq = aseq
+                    let ok_a = apkt.with({ bytes =>
+                        let tmp = std.bytes.Bytes.with_capacity(bytes.len())
+                        tmp.push_bytes(bytes)
+                        write_all_nb(fd, tmp)
+                    })
+                    Shared.release(move apkt)
+                    if !ok_a {
+                        break
+                    }
+                }
+                .None => ()
+            }
         }
         let poll = Shared.with_mutex(hub) { mut h =>
             h.poll_viewer(code, last_seq)

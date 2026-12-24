@@ -9,9 +9,11 @@ pub const UDP_MAGIC_1: u8 = 'U'
 pub const UDP_TYPE_HELLO: u8 = 1
 pub const UDP_TYPE_HELLO_ACK: u8 = 2
 pub const UDP_TYPE_MEDIA: u8 = 3
+pub const UDP_TYPE_AUDIO: u8 = 4
 
 pub const UDP_HELLO_LEN: u64 = 12
 pub const UDP_MEDIA_HDR_LEN: u64 = 28
+pub const UDP_AUDIO_HDR_LEN: u64 = 24
 pub const UDP_MAX_CHUNK: u64 = 1200
 pub const UDP_MAX_DATAGRAM: u64 = UDP_MEDIA_HDR_LEN + UDP_MAX_CHUNK
 pub const UDP_MAX_FRAGS: u16 = 4096
@@ -43,10 +45,20 @@ pub struct UdpMediaMeta {
 }
 
 @derive(Copy, Eq)
+pub struct UdpAudioMeta {
+    pub codec: u8
+    pub token: u64
+    pub seq: u64
+    pub sample_rate: u32
+    pub channels: u8
+}
+
+@derive(Copy, Eq)
 pub enum UdpPacketKind {
     Hello { token: u64 }
     HelloAck { token: u64 }
     Media { meta: UdpMediaMeta, payload_offset: u64 }
+    Audio { meta: UdpAudioMeta, payload_offset: u64 }
     Invalid
 }
 
@@ -86,6 +98,29 @@ pub fn encode_udp_fragment(
     out.push_bytes(chunk)
 }
 
+/// Encodes one single-datagram UDP audio packet (24-byte header + ADPCM bytes, fits in <= 1200B MTU).
+pub fn encode_udp_audio(
+    token: u64,
+    seq: u64,
+    sample_rate: u32,
+    channels: u8,
+    codec: u8,
+    payload: [u8],
+    mut out: std.bytes.Bytes
+) {
+    out.clear()
+    out.push_byte(UDP_MAGIC_0)
+    out.push_byte(UDP_MAGIC_1)
+    out.push_byte(UDP_TYPE_AUDIO)
+    out.push_byte(codec)
+    out.push_u64_be(token)
+    out.push_u64_be(seq)
+    out.push_u16_be(sample_rate.to_u16())
+    out.push_byte(channels)
+    out.push_byte(0)
+    out.push_bytes(payload)
+}
+
 /// Parses a UDP datagram header without copying payload bytes.
 pub fn parse_udp_datagram(dgram: [u8]) -> UdpPacketKind {
     let n = dgram.len()
@@ -116,6 +151,20 @@ pub fn parse_udp_datagram(dgram: [u8]) -> UdpPacketKind {
         return .Media {
             meta: UdpMediaMeta { codec, token, seq, width, height, frag_idx, frag_count }
             payload_offset: UDP_MEDIA_HDR_LEN
+        }
+    }
+    if kind == UDP_TYPE_AUDIO {
+        if n < UDP_AUDIO_HDR_LEN {
+            return .Invalid
+        }
+        let codec = dgram[3]
+        let token = udp_u64_be(dgram, 4)
+        let seq = udp_u64_be(dgram, 12)
+        let sample_rate = udp_u16_be(dgram, 20).to_u32()
+        let channels = dgram[22]
+        return .Audio {
+            meta: UdpAudioMeta { codec, token, seq, sample_rate, channels }
+            payload_offset: UDP_AUDIO_HDR_LEN
         }
     }
     .Invalid

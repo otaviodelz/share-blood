@@ -248,3 +248,53 @@ test "UdpReassembler handles out-of-order fragments and detects packet loss with
     assert s3 == 3 && dp3 && r.dropped_frames == 1
     assert std.bytes.eq(d3, payload[0..400])
 }
+
+test "IMA-ADPCM stereo audio codec compresses 20ms PCM 4:1 and reconstructs waveform cleanly" {
+    // Generate 20ms (960 stereo frames) of smooth L/R triangle waves (3840 bytes raw S16LE).
+    let pcm = Vec.with_capacity<u8>(AUDIO_PCM_FRAME_BYTES)
+    for i in 0u64..AUDIO_FRAME_SAMPLES {
+        let phase_l = (i % 64).to_i32()
+        let l: i32 = if phase_l < 32 { (phase_l - 16) * 1000 } else { (48 - phase_l) * 1000 }
+        let phase_r = ((i + 16) % 64).to_i32()
+        let r: i32 = if phase_r < 32 { (phase_r - 16) * 800 } else { (48 - phase_r) * 800 }
+        let lu = l.to_i16().to_u16()
+        let ru = r.to_i16().to_u16()
+        pcm.push((lu & 0xff).to_u8())
+        pcm.push(((lu >> 8) & 0xff).to_u8())
+        pcm.push((ru & 0xff).to_u8())
+        pcm.push(((ru >> 8) & 0xff).to_u8())
+    }
+    assert !pcm_is_silent(pcm)
+
+    let encoded = std.bytes.Bytes.new()
+    let enc_len = encode_adpcm_stereo_into(pcm, mut encoded)
+    // 8-byte header + 959 stereo nibble bytes = 967 bytes (fits in 1 single UDP datagram!)
+    assert enc_len == 967
+
+    let decoded = Vec.new<u8>()
+    assert decode_adpcm_stereo_into(encoded.view_of(), mut decoded)
+    assert decoded.len() == AUDIO_PCM_FRAME_BYTES
+
+    // Check waveform reconstruction accuracy (average absolute error well below 4% of full scale).
+    let sum_err: u64 = 0
+    for s in 0u64..(AUDIO_FRAME_SAMPLES * 2) {
+        let off = s * 2
+        let orig = (pcm[off].to_u16() | (pcm[off + 1].to_u16() << 8)).to_i16().to_i32()
+        let rec = (decoded[off].to_u16() | (decoded[off + 1].to_u16() << 8)).to_i16().to_i32()
+        let diff = if orig > rec { orig - rec } else { rec - orig }
+        sum_err += diff.to_u64()
+    }
+    let avg_err = sum_err / (AUDIO_FRAME_SAMPLES * 2)
+    assert avg_err < 700
+
+    // Silence detection check.
+    let silence = Vec.filled<u8>(AUDIO_PCM_FRAME_BYTES, 0)
+    assert pcm_is_silent(silence)
+
+    // UDP audio packet round-trip check.
+    let dgram = std.bytes.Bytes.new()
+    encode_udp_audio(42, 7, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, CODEC_AUDIO_ADPCM, encoded.view_of(), mut dgram)
+    assert dgram.len() == UDP_AUDIO_HDR_LEN + 967
+    let parsed = parse_udp_datagram(dgram.view_of())
+    assert parsed is .Audio { meta: UdpAudioMeta { codec: CODEC_AUDIO_ADPCM, token: 42, seq: 7, sample_rate: 48000, channels: 2 }, .. }
+}

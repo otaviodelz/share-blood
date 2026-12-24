@@ -277,6 +277,140 @@ pub shareable extern service WinKernel {
     fn global_free(hmem: u64) -> u64 = "GlobalFree"
     fn lstrcpyn_w_from_raw(@ptr mut dst: [u16], src: u64, max_chars: i32) -> u64 = "lstrcpynW"
     fn lstrcpyn_w_to_raw(dst: u64, @ptr src: [u16], max_chars: i32) -> u64 = "lstrcpynW"
+    fn copy_mem_to_raw(dst: u64, @ptr src: [u8], len: std.ffi.CSize) = "RtlMoveMemory"
+}
+
+priv const WAVE_MAPPER: u32 = 0xffffffff
+priv const WAVE_FORMAT_PCM: u16 = 1
+priv const WHDR_DONE: u32 = 0x00000001
+priv const WHDR_PREPARED: u32 = 0x00000002
+priv const WIN_AUDIO_RING: u64 = 4
+priv const WIN_AUDIO_BUF_CAP: u64 = 4096
+
+@repr(C)
+@derive(Copy)
+pub struct WinWaveFormatEx {
+    pub w_format_tag: u16
+    pub n_channels: u16
+    pub n_samples_per_sec: u32
+    pub n_avg_bytes_per_sec: u32
+    pub n_block_align: u16
+    pub w_bits_per_sample: u16
+    pub cb_size: u16
+}
+
+@repr(C)
+pub struct WinWaveHdr {
+    pub lp_data: u64
+    pub dw_buffer_length: u32
+    pub dw_bytes_recorded: u32
+    pub dw_user: u64
+    pub dw_flags: u32
+    pub dw_loops: u32
+    pub lp_next: u64
+    pub reserved: u64
+}
+
+@target(os: "windows")
+pub shareable extern service WinMm {
+    fn wave_out_open(mut hwo: u64, dev_id: u32, wfx: WinWaveFormatEx, cb: u64, inst: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn wave_out_prepare_header(hwo: u64, mut hdr: WinWaveHdr, cb_hdr: u32) -> u32 = "waveOutPrepareHeader"
+    fn wave_out_write(hwo: u64, mut hdr: WinWaveHdr, cb_hdr: u32) -> u32 = "waveOutWrite"
+    fn wave_out_unprepare_header(hwo: u64, mut hdr: WinWaveHdr, cb_hdr: u32) -> u32 = "waveOutUnprepareHeader"
+    fn wave_out_reset(hwo: u64) -> u32 = "waveOutReset"
+    fn wave_out_close(hwo: u64) -> u32 = "waveOutClose"
+}
+
+/// Native Windows `winmm.dll` 4-buffer stereo 48kHz S16LE audio playback (zero third-party DLLs).
+pub struct WinAudioOut {
+    hwo: u64 = 0
+    hdrs: Vec<WinWaveHdr>
+    cursor: u64 = 0
+}
+
+pub fn WinAudioOut.empty() -> WinAudioOut {
+    WinAudioOut { hwo: 0, hdrs: [], cursor: 0 }
+}
+
+pub fn WinAudioOut.open() -> WinAudioOut needs { WinMm, WinKernel } {
+    let wfx = WinWaveFormatEx {
+        w_format_tag: WAVE_FORMAT_PCM
+        n_channels: 2
+        n_samples_per_sec: 48000
+        n_avg_bytes_per_sec: 192000
+        n_block_align: 4
+        w_bits_per_sample: 16
+        cb_size: 0
+    }
+    let hwo: u64 = 0
+    if WinMm.wave_out_open(mut hwo, WAVE_MAPPER, wfx, 0, 0, 0) != 0 || hwo == 0 {
+        return WinAudioOut.empty()
+    }
+    let hdrs = Vec.with_capacity<WinWaveHdr>(WIN_AUDIO_RING)
+    for _ in 0..WIN_AUDIO_RING {
+        let ptr = WinKernel.global_alloc(0, std.ffi.CSize.from_u64(WIN_AUDIO_BUF_CAP))
+        hdrs.push(WinWaveHdr {
+            lp_data: ptr
+            dw_buffer_length: 0
+            dw_bytes_recorded: 0
+            dw_user: 0
+            dw_flags: 0
+            dw_loops: 0
+            lp_next: 0
+            reserved: 0
+        })
+    }
+    WinAudioOut { hwo, hdrs, cursor: 0 }
+}
+
+pub fn WinAudioOut.write_pcm(mut ao: WinAudioOut, pcm: [u8]) needs { WinMm, WinKernel } {
+    if ao.hwo == 0 || ao.hdrs.is_empty() || pcm.is_empty() {
+        return
+    }
+    let take: u64 = if pcm.len() > WIN_AUDIO_BUF_CAP { WIN_AUDIO_BUF_CAP } else { pcm.len() }
+    let idx = ao.cursor % ao.hdrs.len()
+    let flags = ao.hdrs[idx].dw_flags
+    if (flags & WHDR_PREPARED) != 0 {
+        if (flags & WHDR_DONE) == 0 {
+            // Ring still playing: drop excess frame to keep low latency without blocking.
+            return
+        }
+        let _ = WinMm.wave_out_unprepare_header(ao.hwo, mut ao.hdrs[idx], 48)
+    }
+    let buf_ptr = ao.hdrs[idx].lp_data
+    if buf_ptr == 0 {
+        return
+    }
+    WinKernel.copy_mem_to_raw(buf_ptr, pcm[0..take], std.ffi.CSize.from_u64(take))
+    ao.hdrs[idx].dw_buffer_length = take.to_u32()
+    ao.hdrs[idx].dw_flags = 0
+    if WinMm.wave_out_prepare_header(ao.hwo, mut ao.hdrs[idx], 48) == 0 {
+        let _ = WinMm.wave_out_write(ao.hwo, mut ao.hdrs[idx], 48)
+        ao.cursor += 1
+    }
+}
+
+pub fn WinAudioOut.clear(mut ao: WinAudioOut) needs { WinMm } {
+    if ao.hwo != 0 {
+        let _ = WinMm.wave_out_reset(ao.hwo)
+    }
+}
+
+pub fn WinAudioOut.close(mut ao: WinAudioOut) needs { WinMm, WinKernel } {
+    if ao.hwo != 0 {
+        let _ = WinMm.wave_out_reset(ao.hwo)
+        for i in 0..ao.hdrs.len() {
+            if (ao.hdrs[i].dw_flags & WHDR_PREPARED) != 0 {
+                let _ = WinMm.wave_out_unprepare_header(ao.hwo, mut ao.hdrs[i], 48)
+            }
+            if ao.hdrs[i].lp_data != 0 {
+                let _ = WinKernel.global_free(ao.hdrs[i].lp_data)
+                ao.hdrs[i].lp_data = 0
+            }
+        }
+        let _ = WinMm.wave_out_close(ao.hwo)
+        ao.hwo = 0
+    }
 }
 
 // ---------------------------------------------------------------------------

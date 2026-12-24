@@ -1,6 +1,7 @@
 namespace server
 
 pub const MAX_GOP_FRAMES: u64 = 128
+pub const MAX_AUDIO_RING: u64 = 16
 pub const DEFAULT_MAX_ROOMS: u64 = 64
 pub const DEFAULT_MAX_VIEWERS: u32 = 20
 
@@ -63,14 +64,19 @@ pub linear struct Room {
     pub udp_reasm: protocol.UdpReassembler
     pub single_packet: Option<Shared<Vec<u8>>>
     pub gop: Vec<GopPacket>
+    pub audio_seq: u64
+    pub audio_ring: Vec<GopPacket>
     pub notify: Shared<std.sync.WaitFlag>
 }
 
 priv fn release_room(move room: Room) {
-    let Room { single_packet, gop, notify, .. } = move room
+    let Room { single_packet, gop, audio_ring, notify, .. } = move room
     release_opt_packet(move single_packet)
     Vec.drain_with(move gop) { move gp =>
         release_gop_packet(move gp)
+    }
+    Vec.drain_with(move audio_ring) { move ap =>
+        release_gop_packet(move ap)
     }
     notify.with({ f => f.notify_all() })
     Shared.release(move notify)
@@ -104,6 +110,17 @@ priv fn store_packet_in_room(mut room: Room, codec: u8, move packet: Vec<u8>) {
         let old_single = std.mem.replace(mut room.single_packet, .Some(move shared_pkt))
         release_opt_packet(move old_single)
     }
+    pulse_room_notify(mut room)
+}
+
+priv fn store_audio_in_room(mut room: Room, move packet: Vec<u8>) {
+    room.audio_seq += 1
+    let next_seq = room.audio_seq
+    let shared_pkt = Shared.new(move packet)
+    if room.audio_ring.len() >= MAX_AUDIO_RING {
+        drain_gop(mut room.audio_ring)
+    }
+    room.audio_ring.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
     pulse_room_notify(mut room)
 }
 
@@ -191,6 +208,8 @@ pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { st
                 udp_reasm: protocol.UdpReassembler.new()
                 single_packet: .None
                 gop: Vec.new_linear<GopPacket>()
+                audio_seq: 0
+                audio_ring: Vec.new_linear<GopPacket>()
                 notify: Shared.new(std.sync.WaitFlag.new())
             }
             let slot: u64 = match (try hub.free_slots.pop()).ok() {
@@ -468,6 +487,87 @@ pub fn Hub.ingest_udp_fragment(
     out
 }
 
+/// Fast-path UDP audio ingestion:
+/// Returns all registered UDP viewer addresses for immediate sub-ms forwarding,
+/// and bridges into `audio_ring` when TCP-only viewers are present.
+pub fn Hub.ingest_udp_audio(
+    mut hub: Hub,
+    host_token: u64,
+    meta: protocol.UdpAudioMeta,
+    payload: [u8]
+) -> Vec<std.sys.SocketAddr> {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let .Some(slot_v) = hub.host_tokens.get_view(host_token) else { return out }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return out }
+    if !room.active || room.host_udp_token != host_token {
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return out
+    }
+
+    let udp_active: u64 = 0
+    for p in room.udp_viewers {
+        if p.addr is .Some(a) {
+            out.push(a)
+            udp_active += 1
+        }
+    }
+
+    if room.viewer_count.to_u64() > udp_active {
+        let wire = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + 14 + payload.len())
+        protocol.encode_audio_raw(meta.seq, meta.sample_rate, meta.channels, meta.codec, payload, mut wire)
+        let pkt = std.bytes.Bytes.into_vec(move wire)
+        store_audio_in_room(mut room, move pkt)
+    }
+
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+    out
+}
+
+/// Publishes a pre-encoded TCP audio packet to a room (for TCP fallback audio).
+pub fn Hub.publish_audio(mut hub: Hub, code: str, move packet: Vec<u8>) -> bool {
+    let .Some(slot_v) = hub.index.get_view(code) else { return false }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return false }
+    let ok = room.active
+    if ok {
+        store_audio_in_room(mut room, move packet)
+    } else {
+        let _ = move packet
+    }
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+    ok
+}
+
+/// Polls the next queued audio packet after `last_audio_seq` for a TCP fallback viewer.
+pub fn Hub.poll_viewer_audio(hub: Hub, code: str, last_audio_seq: u64) -> Option<(u64, Shared<Vec<u8>>)> {
+    let .Some(slot_v) = hub.index.get_view(code) else { return .None }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return .None }
+    let .Some(r) = hub.slots[slot] else { return .None }
+    if !r.active || r.audio_ring.is_empty() { return .None }
+
+    let ring_len = r.audio_ring.len()
+    let first_seq = r.audio_ring[0].seq
+    let latest_seq = r.audio_ring[ring_len - 1].seq
+    if last_audio_seq >= latest_seq {
+        return .None
+    }
+    if last_audio_seq < first_seq {
+        return .Some((first_seq, r.audio_ring[0].packet.share()))
+    }
+    let idx = (last_audio_seq - first_seq) + 1
+    if idx < ring_len {
+        return .Some((r.audio_ring[idx].seq, r.audio_ring[idx].packet.share()))
+    }
+    .None
+}
+
 /// Publishes a pre-encoded frame packet to a room (zero-copy Shared<Vec<u8>> fan-out),
 /// immediately waking all waiting viewers via WaitFlag.
 pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8>) -> Option<u32> {
@@ -529,6 +629,7 @@ pub fn Hub.close_room(mut hub: Hub, code: str) {
     let old_single = std.mem.replace(mut room.single_packet, .None)
     release_opt_packet(move old_single)
     drain_gop(mut room.gop)
+    drain_gop(mut room.audio_ring)
     pulse_room_notify(mut room)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
     match move old_none { .Some(r) => release_room(move r), .None => () }

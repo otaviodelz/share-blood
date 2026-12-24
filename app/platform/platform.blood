@@ -586,3 +586,50 @@ pub fn platform_capture_win_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -
         .None
     }
 }
+
+/// Whether this OS currently supports live system audio capture on the host.
+pub fn platform_supports_audio_capture() -> bool {
+    !(std.os.target() is .Windows)
+}
+
+/// Unified OS-agnostic real-time audio playback output (SDL3 AudioStream on Linux, winmm waveOut on Windows).
+pub struct PlatformAudioOut {
+    linux: LinuxAudioOut
+    win: WinAudioOut
+}
+
+pub fn PlatformAudioOut.empty() -> PlatformAudioOut {
+    PlatformAudioOut { linux: LinuxAudioOut.empty(), win: WinAudioOut.empty() }
+}
+
+pub fn PlatformAudioOut.open() -> PlatformAudioOut needs { SdlAudio, WinMm, WinKernel } {
+    if std.os.target() is .Windows {
+        PlatformAudioOut { linux: LinuxAudioOut.empty(), win: WinAudioOut.open() }
+    } else {
+        PlatformAudioOut { linux: LinuxAudioOut.open(), win: WinAudioOut.empty() }
+    }
+}
+
+pub fn PlatformAudioOut.write_pcm(mut ao: PlatformAudioOut, pcm: [u8]) needs { SdlAudio, WinMm, WinKernel } {
+    if std.os.target() is .Windows {
+        ao.win.write_pcm(pcm)
+    } else {
+        ao.linux.write_pcm(pcm)
+    }
+}
+
+pub fn PlatformAudioOut.clear(mut ao: PlatformAudioOut) needs { SdlAudio, WinMm } {
+    if std.os.target() is .Windows {
+        ao.win.clear()
+    } else {
+        ao.linux.clear()
+    }
+}
+
+pub fn PlatformAudioOut.close(mut ao: PlatformAudioOut) needs { SdlAudio, WinMm, WinKernel } {
+    if std.os.target() is .Windows {
+        ao.win.close()
+    } else {
+        ao.linux.close()
+    }
+}

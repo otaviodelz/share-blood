@@ -385,12 +385,106 @@ priv fn win_tile_share_loop(
     }
 }
 
+priv fn linux_audio_capture_task(
+    udp_opt: Option<std.os.Fd>,
+    udp_target: std.sys.SocketAddr,
+    udp_token: u64,
+    tcp_audio_sink: std.sync.Sink<Vec<u8>>,
+    audio_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    if !platform_supports_audio_capture() {
+        return
+    }
+    let cmd = build_linux_audio_capture_command()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    let child = match move child_res {
+        .Ok(c) => c
+        .Err(_) => return
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let pcm_buf = std.bytes.Bytes.with_capacity(16384)
+    let pcm_pos: u64 = 0
+    let adpcm_buf = std.bytes.Bytes.with_capacity(1024)
+    let dgram_buf = std.bytes.Bytes.with_capacity(1200)
+    let aseq: u64 = 0
+
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            break
+        }
+        if pcm_pos >= 8192 {
+            let rem = pcm_buf.len() - pcm_pos
+            if rem > 0 {
+                pcm_buf.copy_within(0, pcm_pos, rem)
+                pcm_buf.truncate(rem)
+            } else {
+                pcm_buf.clear()
+            }
+            pcm_pos = 0
+        }
+
+        let got_res = try child.read_stdout_within(mut pcm_buf, 20_000_000)
+        match move got_res {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind is .TimedOut || e.kind is .WouldBlock {
+                    continue
+                }
+                break
+            }
+        }
+
+        let enabled = audio_flag.with({ a => a.load(.Acquire) })
+        while pcm_buf.len() - pcm_pos >= protocol.AUDIO_PCM_FRAME_BYTES {
+            let frame_pcm = pcm_buf.view_range(pcm_pos, pcm_pos + protocol.AUDIO_PCM_FRAME_BYTES)
+            pcm_pos += protocol.AUDIO_PCM_FRAME_BYTES
+            if !enabled || protocol.pcm_is_silent(frame_pcm) {
+                continue
+            }
+            adpcm_buf.clear()
+            let enc_n = protocol.encode_adpcm_stereo_into(frame_pcm, mut adpcm_buf)
+            if enc_n == 0 {
+                continue
+            }
+            aseq += 1
+            if udp_opt is .Some(ufd) {
+                protocol.encode_udp_audio(
+                    udp_token,
+                    aseq,
+                    protocol.AUDIO_SAMPLE_RATE,
+                    protocol.AUDIO_CHANNELS,
+                    protocol.CODEC_AUDIO_ADPCM,
+                    adpcm_buf.view_of(),
+                    mut dgram_buf
+                )
+                let _ = try std.sys.Net.send_to(ufd, udp_target, dgram_buf.view_of())
+            } else {
+                let copy_b = std.bytes.Bytes.with_capacity(adpcm_buf.len())
+                copy_b.push_bytes(adpcm_buf.view_of())
+                let _ = tcp_audio_sink.try_send(std.bytes.Bytes.into_vec(move copy_b))
+            }
+        }
+    }
+}
+
 /// Linux streaming loop supporting BOTH `H.264 GPU` and `BLOOD LZ4` over UDP (with TCP fallback).
 priv fn linux_stream_share_loop(
     fd: std.os.Fd,
     udp_opt: Option<std.os.Fd>,
     udp_target: std.sys.SocketAddr,
     udp_token: u64,
+    tcp_audio_ch: std.sync.Channel<Vec<u8>>,
     mut reader: protocol.ConnReader,
     mut tx: std.bytes.Bytes,
     quality: u8,
@@ -434,6 +528,8 @@ priv fn linux_stream_share_loop(
     let au_scratch = std.bytes.Bytes.with_capacity(131072)
 
     let seq: u64 = 0
+    let tcp_audio_seq: u64 = 0
+    let audio_tx = std.bytes.Bytes.with_capacity(1200)
     let idle_reads: u64 = 0
     let is_portal = target is .Portal
     let max_startup_idle: u64 = if is_portal { 1500 } else { 175 }
@@ -454,6 +550,26 @@ priv fn linux_stream_share_loop(
         }
         if poll_info.need_keyframe {
             force_tile_key = true
+        }
+
+        // Drain any TCP-fallback audio packets produced by the audio capture task.
+        loop {
+            match tcp_audio_ch.try_recv() {
+                .Ok(adpcm_pkt) => {
+                    tcp_audio_seq += 1
+                    audio_tx.clear()
+                    protocol.encode_audio_raw(
+                        tcp_audio_seq,
+                        protocol.AUDIO_SAMPLE_RATE,
+                        protocol.AUDIO_CHANNELS,
+                        protocol.CODEC_AUDIO_ADPCM,
+                        adpcm_pkt,
+                        mut audio_tx
+                    )
+                    let _ = write_all_nb(fd, audio_tx, stop_flag)
+                }
+                .Err(_) => break
+            }
         }
 
         compact_cursor(mut stream_buf, mut stream_pos)
@@ -691,6 +807,7 @@ priv fn run_share_session(
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
+    audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
 ) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
@@ -768,18 +885,38 @@ priv fn run_share_session(
     let udp_active = udp_fd_opt.is_some()
     push_event(ev_sink, .ShareStarted { code: code.clone(), udp_active })
 
-    let streamed: bool = if std.os.target() is .Windows {
-        win_tile_share_loop(
+    let streamed = false
+    if std.os.target() is .Windows {
+        streamed = win_tile_share_loop(
             fd, udp_fd_opt, udp_target, udp_token,
             mut reader, mut tx, quality, target_fps, target,
             ev_sink, recycle_ch, preview_flag, stop_flag
         )
     } else {
-        linux_stream_share_loop(
-            fd, udp_fd_opt, udp_target, udp_token,
-            mut reader, mut tx, quality, target_fps, codec_mode, target, disp,
-            ev_sink, recycle_ch, preview_flag, stop_flag
-        )
+        let tcp_audio_ch = std.sync.Channel.new<Vec<u8>>(8)
+        let tcp_audio_sink = tcp_audio_ch.sink()
+        let audio_stop = Shared.new_atomic<bool>(false)
+        scope {
+            let audio_task = fork {
+                let af = audio_flag.share()
+                let as_flag = audio_stop.share()
+                let a_sink = tcp_audio_ch.sink()
+                defer std.sync.Sink.release(move a_sink)
+                defer Shared.release_atomic(move af)
+                defer Shared.release_atomic(move as_flag)
+                linux_audio_capture_task(udp_fd_opt, udp_target, udp_token, a_sink, af, as_flag)
+            }
+            streamed = linux_stream_share_loop(
+                fd, udp_fd_opt, udp_target, udp_token, tcp_audio_ch,
+                mut reader, mut tx, quality, target_fps, codec_mode, target, disp,
+                ev_sink, recycle_ch, preview_flag, stop_flag
+            )
+            audio_stop.with({ a => a.store(true, .Release) })
+            std.tasks.Task.join_ok(move audio_task)
+        }
+        std.sync.Sink.release(move tcp_audio_sink)
+        std.sync.Channel.release(move tcp_audio_ch)
+        Shared.release_atomic(move audio_stop)
     }
 
     if streamed {
@@ -833,8 +970,9 @@ priv fn run_watch_session(
     raw_code: str,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
+    mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let norm_res = try protocol.normalize_code(raw_code)
     let code = match move norm_res {
         .Ok(c) => c
@@ -935,6 +1073,10 @@ priv fn run_watch_session(
     let h264_dec = H264Decoder.empty()
     defer h264_dec.close()
     let h264_got_key = false
+    let audio_out = PlatformAudioOut.empty()
+    let audio_opened = false
+    defer audio_out.close()
+    let pcm_scratch = Vec.with_capacity<u8>(protocol.AUDIO_PCM_FRAME_BYTES)
 
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
@@ -954,26 +1096,47 @@ priv fn run_watch_session(
                 let ugot = try std.sys.Net.recv_from(ufd, mut udp_rx, 2048)
                 match move ugot {
                     .Ok(_) => {
-                        if protocol.parse_udp_datagram(udp_rx.view_of()) is .Media { meta, payload_offset } {
-                            let ev = udp_reasm.push(meta, udp_rx.view_range(payload_offset, udp_rx.len()))
-                            if ev is .Complete { seq, width, height, codec, data, dropped_prev } {
-                                if dropped_prev {
-                                    need_pli = true
-                                }
-                                if codec == protocol.CODEC_TILE_KEY {
-                                    tile_batch.clear()
-                                    tile_batch.push((seq, width, height, codec, move data))
-                                } else if codec == protocol.CODEC_TILE_DELTA {
-                                    tile_batch.push((seq, width, height, codec, move data))
-                                } else if codec == protocol.CODEC_H264_KEY {
-                                    h264_batch.clear()
-                                    h264_batch.push((seq, codec, move data))
-                                } else if codec == protocol.CODEC_H264_DELTA {
-                                    h264_batch.push((seq, codec, move data))
-                                } else {
-                                    latest_jpeg = .Some((seq, width, height, codec, move data))
+                        let upkt = protocol.parse_udp_datagram(udp_rx.view_of())
+                        match upkt {
+                            .Media { meta, payload_offset } => {
+                                let ev = udp_reasm.push(meta, udp_rx.view_range(payload_offset, udp_rx.len()))
+                                if ev is .Complete { seq, width, height, codec, data, dropped_prev } {
+                                    if dropped_prev {
+                                        need_pli = true
+                                    }
+                                    if codec == protocol.CODEC_TILE_KEY {
+                                        tile_batch.clear()
+                                        tile_batch.push((seq, width, height, codec, move data))
+                                    } else if codec == protocol.CODEC_TILE_DELTA {
+                                        tile_batch.push((seq, width, height, codec, move data))
+                                    } else if codec == protocol.CODEC_H264_KEY {
+                                        h264_batch.clear()
+                                        h264_batch.push((seq, codec, move data))
+                                    } else if codec == protocol.CODEC_H264_DELTA {
+                                        h264_batch.push((seq, codec, move data))
+                                    } else {
+                                        latest_jpeg = .Some((seq, width, height, codec, move data))
+                                    }
                                 }
                             }
+                            .Audio { meta, payload_offset } => {
+                                if meta.codec == protocol.CODEC_AUDIO_ADPCM {
+                                    let muted = mute_flag.with({ a => a.load(.Acquire) })
+                                    if muted {
+                                        if audio_opened { audio_out.clear() }
+                                    } else {
+                                        if !audio_opened {
+                                            audio_out = PlatformAudioOut.open()
+                                            audio_opened = true
+                                        }
+                                        let a_view = udp_rx.view_range(payload_offset, udp_rx.len())
+                                        if protocol.decode_adpcm_stereo_into(a_view, mut pcm_scratch) {
+                                            audio_out.write_pcm(pcm_scratch)
+                                        }
+                                    }
+                                }
+                            }
+                            _ => ()
                         }
                     }
                     .Err(_) => break
@@ -1009,6 +1172,22 @@ priv fn run_watch_session(
                         h264_batch.push((seq, codec, move data))
                     } else {
                         latest_jpeg = .Some((seq, width, height, codec, move data))
+                    }
+                }
+                .Some(.Some(.Audio { codec, data, .. })) => {
+                    if codec == protocol.CODEC_AUDIO_ADPCM {
+                        let muted = mute_flag.with({ a => a.load(.Acquire) })
+                        if muted {
+                            if audio_opened { audio_out.clear() }
+                        } else {
+                            if !audio_opened {
+                                audio_out = PlatformAudioOut.open()
+                                audio_opened = true
+                            }
+                            if protocol.decode_adpcm_stereo_into(data, mut pcm_scratch) {
+                                audio_out.write_pcm(pcm_scratch)
+                            }
+                        }
                     }
                 }
                 .Some(.Some(.ViewerCount { count })) => {
@@ -1148,10 +1327,14 @@ pub fn run_worker(
     move ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     move preview_flag: Shared<Atomic<bool>>,
+    move audio_flag: Shared<Atomic<bool>>,
+    move mute_flag: Shared<Atomic<bool>>,
     move stop_flag: Shared<Atomic<bool>>
-) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Sink.release(move ev_sink)
     defer Shared.release_atomic(move preview_flag)
+    defer Shared.release_atomic(move audio_flag)
+    defer Shared.release_atomic(move mute_flag)
     defer Shared.release_atomic(move stop_flag)
 
     loop {
@@ -1164,11 +1347,11 @@ pub fn run_worker(
             .Shutdown => break
             .StartShare { server_addr, password, quality, target_fps, codec_mode, target, disp } => {
                 stop_flag.with({ a => a.store(false, .Release) })
-                run_share_session(server_addr, password, quality, target_fps, codec_mode, target, disp, ev_sink, recycle_ch, preview_flag, stop_flag)
+                run_share_session(server_addr, password, quality, target_fps, codec_mode, target, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
             }
             .StartWatch { server_addr, code } => {
                 stop_flag.with({ a => a.store(false, .Release) })
-                run_watch_session(server_addr, code, ev_sink, recycle_ch, stop_flag)
+                run_watch_session(server_addr, code, ev_sink, recycle_ch, mute_flag, stop_flag)
             }
         }
     }

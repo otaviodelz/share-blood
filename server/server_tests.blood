@@ -459,7 +459,21 @@ test "relay enforces host password, max_viewers, UDP media forwarding, and PLI k
             }
             assert got_udp_frame
 
-            // 7) Viewer sends RequestKeyframe (PLI) over TCP -> Host receives RequestKeyframe over TCP!
+            // 7) Host sends an IMA-ADPCM audio packet over UDP -> Viewer 1 receives it with token scrubbed!
+            let audio_payload = Vec.filled<u8>(967, 0x33)
+            protocol.encode_udp_audio(
+                host_tok, 1, protocol.AUDIO_SAMPLE_RATE, protocol.AUDIO_CHANNELS,
+                protocol.CODEC_AUDIO_ADPCM, audio_payload, mut dgram
+            )
+            let _ = std.sys.Net.send_to(h_udp, udp_addr, dgram.view_of())?
+            rx.clear()
+            let _ = std.sys.Net.recv_from(v_udp, mut rx, 2048)?
+            let audio_parsed = protocol.parse_udp_datagram(rx.view_of())
+            let .Audio { meta: am, payload_offset: ao } = audio_parsed else { assert false; return }
+            assert am.token == 0 && am.seq == 1 && am.sample_rate == 48000 && am.channels == 2 && am.codec == protocol.CODEC_AUDIO_ADPCM
+            assert std.bytes.eq(rx.view_range(ao, rx.len()), audio_payload)
+
+            // 8) Viewer sends RequestKeyframe (PLI) over TCP -> Host receives RequestKeyframe over TCP!
             protocol.send_message(v1_fd, .RequestKeyframe, mut tmp_tx)?
             let got_pli = false
             for _ in 0..6 {

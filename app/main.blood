@@ -12,6 +12,7 @@ priv struct AppCli {
     quality: u8
     target_fps: u8
     codec_mode: CodecMode
+    no_audio: bool
     show_help: bool
 }
 
@@ -44,6 +45,7 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
     let quality: u8 = QUALITY_BALANCED
     let target_fps: u8 = FPS_60
     let codec_mode = platform_default_codec()
+    let no_audio = false
     let show_help = false
 
     let i: u64 = 0
@@ -74,6 +76,9 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
         } else if a == "--codec" && i + 1 < args.len() {
             codec_mode = parse_codec_arg(args[i + 1])
             i += 2
+        } else if a == "--no-audio" {
+            no_audio = true
+            i += 1
         } else if a == "--fps" && i + 1 < args.len() {
             let parsed = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } => 60
@@ -86,7 +91,7 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
         }
     }
 
-    AppCli { server_addr, password, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, show_help }
+    AppCli { server_addr, password, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, no_audio, show_help }
 }
 
 priv fn stop_active_session(mut pw: PlatformWindow, mut state: AppState, stop_flag: view Shared<Atomic<bool>>) {
@@ -310,6 +315,8 @@ priv fn handle_click(
     now_ns: u64,
     cmd_sink: std.sync.Sink<WorkerCmd>,
     preview_flag: view Shared<Atomic<bool>>,
+    audio_flag: view Shared<Atomic<bool>>,
+    mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
 ) needs { Sdl, WinUser, WinKernel, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let lay = compute_layout(state.win_w, state.win_h, state.mode, state.source_tab)
@@ -415,6 +422,9 @@ priv fn handle_click(
                 if pw.clipboard_set(pretty) {
                     state.copied_until_ns = now_ns + 2_000_000_000
                 }
+            } else if platform_supports_audio_capture() && rect_contains(lay.audio_btn, px, py) {
+                state.host_audio = !state.host_audio
+                audio_flag.with({ a => a.store(state.host_audio, .Release) })
             } else if rect_contains(lay.preview_btn, px, py) {
                 state.host_preview = !state.host_preview
                 if !state.host_preview {
@@ -427,7 +437,10 @@ priv fn handle_click(
             }
         }
         .Watching => {
-            if rect_contains(lay.fullscreen_btn, px, py) {
+            if rect_contains(lay.audio_btn, px, py) {
+                state.viewer_muted = !state.viewer_muted
+                mute_flag.with({ a => a.store(state.viewer_muted, .Release) })
+            } else if rect_contains(lay.fullscreen_btn, px, py) {
                 state.fullscreen = !state.fullscreen
                 pw.set_fullscreen(state.fullscreen)
             } else if rect_contains(lay.stop_btn, px, py) {
@@ -446,6 +459,8 @@ priv fn run_ui_loop(
     ev_ch: std.sync.Channel<WorkerEvent>,
     recycle_sink: std.sync.Sink<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
+    audio_flag: view Shared<Atomic<bool>>,
+    mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
 ) -> u8 needs { Ft, Sdl, WinUser, WinGdi, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let pw_opt = PlatformWindow.open("ShareBlood", 1120, 740)
@@ -460,6 +475,8 @@ priv fn run_ui_loop(
     state.quality = cli.quality
     state.target_fps = cli.target_fps
     state.codec_mode = cli.codec_mode
+    state.host_audio = !cli.no_audio
+    audio_flag.with({ a => a.store(state.host_audio, .Release) })
     if cli.auto_portal {
         state.source_tab = .Portal
     }
@@ -517,7 +534,7 @@ priv fn run_ui_loop(
                 .MouseDownLeft { x, y } => {
                     state.mouse_x = x
                     state.mouse_y = y
-                    handle_click(mut pw, mut state, disp, runtime_dir, hypr_sig, x, y, now_ns, cmd_sink, preview_flag, stop_flag)
+                    handle_click(mut pw, mut state, disp, runtime_dir, hypr_sig, x, y, now_ns, cmd_sink, preview_flag, audio_flag, mute_flag, stop_flag)
                 }
                 .TextInput { text } => {
                     if state.mode is .Idle {
@@ -528,6 +545,9 @@ priv fn run_ui_loop(
                         } else if state.focus is .Code {
                             append_filtered(mut state.code_input, text, 8, true)
                         }
+                    } else if state.mode is .Watching && (text == "m" || text == "M") {
+                        state.viewer_muted = !state.viewer_muted
+                        mute_flag.with({ a => a.store(state.viewer_muted, .Release) })
                     }
                 }
                 .KeyDown { key } => {
@@ -644,6 +664,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
         let recycle_ch = std.sync.Channel.new<Vec<u8>>(3)
         let recycle_sink = recycle_ch.sink()
         let preview_flag = Shared.new_atomic<bool>(false)
+        let audio_flag = Shared.new_atomic<bool>(!cli.no_audio)
+        let mute_flag = Shared.new_atomic<bool>(false)
         let stop_flag = Shared.new_atomic<bool>(false)
 
         let exit_code: u8 = 0
@@ -651,14 +673,16 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
             let worker_task = fork {
                 let ev_sink = ev_ch.sink()
                 let pf = preview_flag.share()
+                let af = audio_flag.share()
+                let mf = mute_flag.share()
                 let sf = stop_flag.share()
-                provide { Av, MemCpy, WinUser, WinGdi } {
-                    run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move sf)
+                provide { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel } {
+                    run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move af, move mf, move sf)
                 }
             }
 
             provide { Ft, Sdl, WinUser, WinGdi, WinKernel } {
-                exit_code = run_ui_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, stop_flag)
+                exit_code = run_ui_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, audio_flag, mute_flag, stop_flag)
             }
 
             stop_flag.with({ a => a.store(true, .Release) })
@@ -673,6 +697,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
         std.sync.Channel.release(move ev_ch)
         std.sync.Channel.release(move recycle_ch)
         Shared.release_atomic(move preview_flag)
+        Shared.release_atomic(move audio_flag)
+        Shared.release_atomic(move mute_flag)
         Shared.release_atomic(move stop_flag)
         exit_code
     }

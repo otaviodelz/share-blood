@@ -19,6 +19,7 @@ pub const TAG_PONG: u8 = 10
 pub const TAG_HELLO_HOST_AUTH: u8 = 11
 pub const TAG_UDP_READY: u8 = 12
 pub const TAG_REQUEST_KEYFRAME: u8 = 13
+pub const TAG_AUDIO: u8 = 14
 
 pub const CODEC_JPEG: u8 = 1
 pub const CODEC_PNG: u8 = 2
@@ -27,6 +28,7 @@ pub const CODEC_H264_KEY: u8 = 4
 pub const CODEC_H264_DELTA: u8 = 5
 pub const CODEC_TILE_KEY: u8 = 6
 pub const CODEC_TILE_DELTA: u8 = 7
+pub const CODEC_AUDIO_ADPCM: u8 = 8
 
 pub const ERR_ROOM_NOT_FOUND: u8 = 1
 pub const ERR_INVALID_CODE: u8 = 2
@@ -61,6 +63,7 @@ pub enum Message {
     Pong { nonce: u64 }
     UdpReady { udp_port: u16, token: u64 }
     RequestKeyframe
+    Audio { seq: u64, sample_rate: u32, channels: u8, codec: u8, data: Vec<u8> }
 }
 
 pub enum DecodeStep {
@@ -143,6 +146,14 @@ pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
             out.push_u64_be(token)
         }
         .RequestKeyframe => push_header(mut out, TAG_REQUEST_KEYFRAME, 0)
+        .Audio { seq, sample_rate, channels, codec, data } => {
+            push_header(mut out, TAG_AUDIO, 14 + data.len())
+            out.push_u64_be(seq)
+            out.push_u32_be(sample_rate)
+            out.push_byte(channels)
+            out.push_byte(codec)
+            out.push_bytes(data)
+        }
     }
 }
 
@@ -159,6 +170,16 @@ pub fn encode_frame_raw(seq: u64, width: u32, height: u32, codec: u8, data: [u8]
     out.push_u64_be(seq)
     out.push_u32_be(width)
     out.push_u32_be(height)
+    out.push_byte(codec)
+    out.push_bytes(data)
+}
+
+/// Encodes a raw audio packet directly from a byte slice without wrapping in Message.
+pub fn encode_audio_raw(seq: u64, sample_rate: u32, channels: u8, codec: u8, data: [u8], mut out: std.bytes.Bytes) {
+    push_header(mut out, TAG_AUDIO, 14 + data.len())
+    out.push_u64_be(seq)
+    out.push_u32_be(sample_rate)
+    out.push_byte(channels)
     out.push_byte(codec)
     out.push_bytes(data)
 }
@@ -253,6 +274,20 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
             .UdpReady { udp_port, token }
         }
         TAG_REQUEST_KEYFRAME => .RequestKeyframe
+        TAG_AUDIO => {
+            if payload.len() < 14 {
+                fail .TruncatedPayload
+            }
+            let seq = read_u64_be(payload, 0)
+            let sample_rate = read_u32_be(payload, 8)
+            let channels = payload[12]
+            let codec = payload[13]
+            let data_slice = payload[14..]
+            let tmp = std.bytes.Bytes.with_capacity(data_slice.len())
+            tmp.push_bytes(data_slice)
+            let data = std.bytes.Bytes.into_vec(move tmp)
+            .Audio { seq, sample_rate, channels, codec, data }
+        }
         _ => fail .UnknownTag { tag }
     }
     .Ready { msg, consumed: total }

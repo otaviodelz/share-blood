@@ -56,6 +56,8 @@ pub struct AppState {
     pub copied_until_ns: u64 = 0
     pub fullscreen: bool = false
     pub host_preview: bool = false
+    pub host_audio: bool = true
+    pub viewer_muted: bool = false
 
     // Window picker state
     pub windows: Vec<WindowEntry> = []
@@ -132,6 +134,7 @@ pub struct Layout {
     pub codec_h264: Rect
     pub primary_btn: Rect
     pub copy_btn: Rect
+    pub audio_btn: Rect
     pub preview_btn: Rect
     pub stop_btn: Rect
     pub fullscreen_btn: Rect
@@ -202,6 +205,13 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
     } else {
         zero_rect()
     }
+    let audio_btn = if mode is .Sharing {
+        Rect { x: w - 318.0, y: 14.0, w: 94.0, h: 30.0 }
+    } else if mode is .Watching {
+        Rect { x: w - 318.0, y: 14.0, w: 86.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
     let preview_btn = if mode is .Sharing {
         Rect { x: w - 216.0, y: 14.0, w: 106.0, h: 30.0 }
     } else {
@@ -233,7 +243,7 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
         src_screen, src_window, src_portal, win_refresh, win_list_box,
         q_fast, q_bal, q_high, q_native,
         fps_30, fps_60, codec_lz4, codec_h264,
-        primary_btn, copy_btn, preview_btn, stop_btn, fullscreen_btn, video_area
+        primary_btn, copy_btn, audio_btn, preview_btn, stop_btn, fullscreen_btn, video_area
     }
 }
 
@@ -683,6 +693,10 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 pw.draw_text(.MonoSm, tx + 382.0, 22.0, kb_lbl, COL_DIM)
             }
 
+            if platform_supports_audio_capture() {
+                let som_lbl = if s.host_audio { "SOM: ON" } else { "SOM: OFF" }
+                draw_action_button(mut pw, .MonoSm, lay.audio_btn, som_lbl, false, s.mouse_x, s.mouse_y)
+            }
             let prev_lbl = if s.host_preview { "PRÉVIA: ON" } else { "PRÉVIA: OFF" }
             draw_action_button(mut pw, .MonoSm, lay.preview_btn, prev_lbl, false, s.mouse_x, s.mouse_y)
             draw_action_button(mut pw, .MonoSm, lay.stop_btn, "PARAR", true, s.mouse_x, s.mouse_y)
@@ -741,6 +755,8 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 pw.draw_text(.MonoSm, 634.0, 22.0, v_lbl, tcol)
             }
 
+            let mute_lbl = if s.viewer_muted { "MUDO (M)" } else { "SOM: ON" }
+            draw_action_button(mut pw, .MonoSm, lay.audio_btn, mute_lbl, false, s.mouse_x, s.mouse_y)
             let fs_lbl = if s.fullscreen { "JANELA (F11)" } else { "TELA CHEIA" }
             draw_action_button(mut pw, .MonoSm, lay.fullscreen_btn, fs_lbl, false, s.mouse_x, s.mouse_y)
             draw_action_button(mut pw, .MonoSm, lay.stop_btn, "SAIR", true, s.mouse_x, s.mouse_y)
