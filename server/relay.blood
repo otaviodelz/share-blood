@@ -168,36 +168,61 @@ priv fn handle_host_session(
     fd: std.os.Fd,
     mut reader: protocol.ConnReader,
     hub: view Shared<Mutex<Hub>>,
+    reconnect_code: Option<str>,
     udp_port: u16,
     udp_tx_fd: Option<std.os.BorrowedFd>,
     verbose: bool
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let scratch = std.bytes.Bytes.with_capacity(65536)
+    let is_reconnect = reconnect_code.is_some()
     let created_opt: Option<(str, u64)> = try {
         Shared.with_mutex(hub) { mut h =>
-            h.create_room_with_token()?
+            match reconnect_code {
+                .Some(rc) => h.reattach_host(rc)?
+                .None => h.create_room_with_token()?
+            }
         }
     } catch {
         std.os.Errno { .. } => .None
     }
     let .Some((code, host_token)) = move created_opt else {
-        send_error(fd, protocol.ERR_SERVER_BUSY, "Limite de salas atingido no servidor", mut scratch)
+        if is_reconnect {
+            send_error(fd, protocol.ERR_ROOM_NOT_FOUND, "Sala anterior expirou; crie uma nova sala", mut scratch)
+        } else {
+            send_error(fd, protocol.ERR_SERVER_BUSY, "Limite de salas atingido no servidor", mut scratch)
+        }
         return
     }
+    let explicit_stop = false
     defer {
-        Shared.with_mutex(hub) { mut h =>
-            h.close_room(code)
-        }
-        if verbose {
-            let pretty = protocol.format_code(code)
-            log_line("[server] sala $pretty encerrada")
+        if explicit_stop {
+            Shared.with_mutex(hub) { mut h =>
+                h.close_room(code)
+            }
+            if verbose {
+                let pretty = protocol.format_code(code)
+                log_line("[server] sala $pretty encerrada")
+            }
+        } else {
+            let now_ns = std.sys.Clock.now()
+            Shared.with_mutex(hub) { mut h =>
+                h.detach_host(code, now_ns)
+            }
+            if verbose {
+                let pretty = protocol.format_code(code)
+                log_line("[server] host desconectou da sala $pretty (aguardando reconexao 30s)")
+            }
         }
     }
 
     if verbose {
         let active_n = Shared.with_mutex(hub) { mut h => h.active_room_count() }
         let pretty = protocol.format_code(code)
-        log_line("[server] nova sala criada: $pretty (ativas: $active_n)")
+        if is_reconnect {
+            log_line("[server] host reconectou na sala $pretty (ativas: $active_n)")
+        } else {
+            log_line("[server] nova sala criada: $pretty (ativas: $active_n)")
+        }
     }
 
     if (try protocol.send_message(fd, .RoomCreated { code: code.clone() }, mut scratch)).is_err() {
@@ -307,6 +332,7 @@ priv fn handle_host_session(
                         }
                         .Pong { .. } => ()
                         .StopShare => {
+                            explicit_stop = true
                             closed = true
                             break
                         }
@@ -550,7 +576,7 @@ priv fn handle_client(
     move fd: std.os.Fd,
     hub: view Shared<Mutex<Hub>>,
     cfg: ServerConfig
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
     let reader = protocol.ConnReader.new()
     let scratch = std.bytes.Bytes.with_capacity(256)
@@ -565,14 +591,21 @@ priv fn handle_client(
                 send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha obrigatoria para compartilhar neste servidor", mut scratch)
                 return
             }
-            handle_host_session(fd, mut reader, hub, cfg.udp_port, .None, cfg.verbose)
+            handle_host_session(fd, mut reader, hub, .None, cfg.udp_port, .None, cfg.verbose)
         }
         .HelloHostAuth { password } => {
             if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
                 send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
                 return
             }
-            handle_host_session(fd, mut reader, hub, cfg.udp_port, .None, cfg.verbose)
+            handle_host_session(fd, mut reader, hub, .None, cfg.udp_port, .None, cfg.verbose)
+        }
+        .ReconnectHost { code, password } => {
+            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
+                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+                return
+            }
+            handle_host_session(fd, mut reader, hub, .Some(code), cfg.udp_port, .None, cfg.verbose)
         }
         .JoinRoom { code } => handle_viewer_session(fd, mut reader, code, hub, cfg.udp_port, cfg.verbose)
         .Ping { nonce } => {
@@ -588,7 +621,7 @@ priv fn worker_loop(
     ch: std.sync.Channel<std.os.Fd>,
     move hub: Shared<Mutex<Hub>>,
     cfg: ServerConfig
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
     loop {
         let fd_res = try ch.recv()
@@ -604,7 +637,7 @@ pub fn serve_listener_with_config(
     listener: std.os.Fd,
     udp_socket: Option<std.os.Fd>,
     cfg: ServerConfig
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let hub_inner = Hub.new_with_limits(cfg.max_rooms, cfg.max_viewers)?
     let hub = Shared.new_mutex(move hub_inner)
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
@@ -635,9 +668,18 @@ pub fn serve_listener_with_config(
         }
 
         let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let gc_ticks: u64 = 0
         loop {
             if std.tasks.scope_cancelled() {
                 break
+            }
+            gc_ticks += 1
+            if gc_ticks >= 100 {
+                gc_ticks = 0
+                let now_ns = std.sys.Clock.now()
+                Shared.with_mutex(hub) { mut h =>
+                    h.expire_detached_rooms(now_ns, HOST_RECONNECT_GRACE_NS)
+                }
             }
             let acc = try std.sys.Net.accept_nonblocking(listener)
             match move acc {
@@ -682,7 +724,7 @@ pub fn serve_listener_with_config(
 }
 
 /// Convenience wrapper running TCP-only relay on `listener` (keeps existing callers/tests intact).
-pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn serve_listener(listener: std.os.Fd, workers: u64, verbose: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let no_udp: Option<std.os.Fd> = .None
     defer {
         match move no_udp {

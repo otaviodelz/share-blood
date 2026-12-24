@@ -796,9 +796,40 @@ priv fn send_fallback_jpeg(
     true
 }
 
-priv fn run_share_session(
+priv fn sleep_cancellable_ms(total_ms: u64, stop_flag: view Shared<Atomic<bool>>) -> bool needs { std.tasks.Tasks } {
+    let elapsed: u64 = 0
+    while elapsed < total_ms {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            return false
+        }
+        let step: u64 = if total_ms - elapsed > 50 { 50 } else { total_ms - elapsed }
+        let slept = try std.tasks.sleep(std.time.millis(step.to_i64()))
+        if slept.is_err() {
+            return false
+        }
+        elapsed += step
+    }
+    !stop_flag.with({ a => a.load(.Acquire) }) && !std.tasks.scope_cancelled()
+}
+
+priv fn reconnect_backoff_ms(attempt: u64) -> u64 {
+    if attempt <= 1 { 1000 }
+    else if attempt == 2 { 2000 }
+    else if attempt == 3 { 3000 }
+    else { 5000 }
+}
+
+priv enum ShareAttemptResult {
+    Stopped { message: str, is_error: bool }
+    NetworkDrop { last_code: str }
+    RoomExpired
+}
+
+priv fn run_share_once(
+    addr: std.sys.SocketAddr,
     server_addr: str,
     password: str,
+    reconnect_code: str,
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
@@ -809,22 +840,16 @@ priv fn run_share_session(
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
-
-    let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
-    let .Some(addr) = addr_opt else {
-        push_event(ev_sink, .SessionEnded { message: "endereco do servidor invalido: $server_addr", is_error: true })
-        return
-    }
-
+) -> ShareAttemptResult needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
     let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
     let fd = match move fd_res {
         .Ok(f) => f
         .Err(_) => {
-            push_event(ev_sink, .SessionEnded { message: "nao foi possivel conectar em $server_addr", is_error: true })
-            return
+            if !reconnect_code.is_empty() {
+                return .NetworkDrop { last_code: reconnect_code.clone() }
+            }
+            return .Stopped { message: "nao foi possivel conectar em $server_addr", is_error: true }
         }
     }
     defer std.sys.Net.close_quiet(move fd)
@@ -832,30 +857,37 @@ priv fn run_share_session(
     let tx = std.bytes.Bytes.with_capacity(262144)
     let reader = protocol.ConnReader.new()
 
-    let hello_msg: protocol.Message = if password.is_empty() {
+    let hello_msg: protocol.Message = if !reconnect_code.is_empty() {
+        .ReconnectHost { code: reconnect_code.clone(), password: password.clone() }
+    } else if password.is_empty() {
         .HelloHost
     } else {
         .HelloHostAuth { password: password.clone() }
     }
     if (try protocol.send_message(fd, hello_msg, mut tx)).is_err() {
-        push_event(ev_sink, .SessionEnded { message: "falha ao registrar sala no servidor", is_error: true })
-        return
+        if !reconnect_code.is_empty() {
+            return .NetworkDrop { last_code: reconnect_code.clone() }
+        }
+        return .Stopped { message: "falha ao registrar sala no servidor", is_error: true }
     }
 
     let first_opt: Option<protocol.Message> = try reader.read_message(fd)
     let .Some(first) = first_opt else {
-        push_event(ev_sink, .SessionEnded { message: "servidor fechou a conexao inesperadamente", is_error: true })
-        return
+        if !reconnect_code.is_empty() {
+            return .NetworkDrop { last_code: reconnect_code.clone() }
+        }
+        return .Stopped { message: "servidor fechou a conexao inesperadamente", is_error: true }
     }
     let code = match move first {
         .RoomCreated { code } => code
-        .Error { message, .. } => {
-            push_event(ev_sink, .SessionEnded { message, is_error: true })
-            return
+        .Error { code: err_code, message } => {
+            if !reconnect_code.is_empty() && err_code == protocol.ERR_ROOM_NOT_FOUND {
+                return .RoomExpired
+            }
+            return .Stopped { message, is_error: true }
         }
         _ => {
-            push_event(ev_sink, .SessionEnded { message: "resposta inesperada do servidor", is_error: true })
-            return
+            return .Stopped { message: "resposta inesperada do servidor", is_error: true }
         }
     }
 
@@ -920,13 +952,14 @@ priv fn run_share_session(
     }
 
     if streamed {
-        if stop_flag.with({ a => a.load(.Acquire) }) {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
             tx.clear()
             protocol.encode(.StopShare, mut tx)
             let _ = try std.sys.Net.send_from(fd, tx, 0)
-            push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+            return .Stopped { message: "compartilhamento encerrado", is_error: false }
         }
-        return
+        // Unexpected drop while streaming -> attempt automatic reconnect keeping the same room code!
+        return .NetworkDrop { last_code: code }
     }
 
     // Linux fallback one-shot capture loop (grim on Wayland / ffmpeg on X11)
@@ -936,16 +969,14 @@ priv fn run_share_session(
             break
         }
         let poll_info = poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag)
-        if poll_info.err_msg is .Some(err_msg) {
-            push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
-            return
+        if poll_info.err_msg is .Some(_) {
+            return .NetworkDrop { last_code: code }
         }
         let cap_res = try capture_screen_jpeg(quality, target, disp)
         let jpeg = match move cap_res {
             .Ok(bytes) => bytes
             .Err(err) => {
-                push_event(ev_sink, .SessionEnded { message: err.message, is_error: true })
-                return
+                return .Stopped { message: err.message, is_error: true }
             }
         }
         if stop_flag.with({ a => a.load(.Acquire) }) {
@@ -954,35 +985,31 @@ priv fn run_share_session(
         seq += 1
         let want_preview = preview_flag.with({ a => a.load(.Acquire) })
         if !send_fallback_jpeg(fd, seq, jpeg, want_preview, mut tx, ev_sink, recycle_ch, stop_flag) {
-            push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-            return
+            return .NetworkDrop { last_code: code }
         }
     }
 
     tx.clear()
     protocol.encode(.StopShare, mut tx)
     let _ = try std.sys.Net.send_from(fd, tx, 0)
-    push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+    .Stopped { message: "compartilhamento encerrado", is_error: false }
 }
 
-priv fn run_watch_session(
+priv fn run_share_session(
     server_addr: str,
-    raw_code: str,
+    password: str,
+    quality: u8,
+    target_fps: u8,
+    codec_mode: CodecMode,
+    target: CaptureTarget,
+    disp: DisplayEnv,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
-    mute_flag: view Shared<Atomic<bool>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    let norm_res = try protocol.normalize_code(raw_code)
-    let code = match move norm_res {
-        .Ok(c) => c
-        .Err(_) => {
-            push_event(ev_sink, .SessionEnded { message: "codigo invalido: digite 6 letras/numeros", is_error: true })
-            return
-        }
-    }
-
-    push_event(ev_sink, .Connecting { message: "conectando a sala ${protocol.format_code(code)}..." })
+) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
 
     let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
     let .Some(addr) = addr_opt else {
@@ -990,13 +1017,77 @@ priv fn run_watch_session(
         return
     }
 
+    let reconnect_code = ""
+    let attempt: u64 = 0
+    loop {
+        let res = run_share_once(
+            addr, server_addr, password, reconnect_code,
+            quality, target_fps, codec_mode, target.clone(), disp.clone(),
+            ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag
+        )
+        match move res {
+            .Stopped { message, is_error } => {
+                push_event(ev_sink, .SessionEnded { message, is_error })
+                return
+            }
+            .RoomExpired => {
+                reconnect_code = ""
+                attempt = 0
+                push_event(ev_sink, .Connecting { message: "sala anterior expirou · criando nova sala..." })
+                if !sleep_cancellable_ms(500, stop_flag) {
+                    push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+                    return
+                }
+            }
+            .NetworkDrop { last_code } => {
+                if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+                    push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+                    return
+                }
+                reconnect_code = last_code
+                attempt += 1
+                if attempt > 12 {
+                    push_event(ev_sink, .SessionEnded { message: "conexao perdida com o servidor apos varias tentativas", is_error: true })
+                    return
+                }
+                let wait_ms = reconnect_backoff_ms(attempt)
+                let pretty = protocol.format_code(reconnect_code)
+                push_event(ev_sink, .Connecting {
+                    message: "conexao instavel · reconectando sala $pretty (tentativa $attempt/12)..."
+                })
+                if !sleep_cancellable_ms(wait_ms, stop_flag) {
+                    push_event(ev_sink, .SessionEnded { message: "compartilhamento encerrado", is_error: false })
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv enum WatchAttemptResult {
+    Stopped { message: str, is_error: bool }
+    NetworkDrop { had_joined: bool }
+}
+
+priv fn run_watch_once(
+    addr: std.sys.SocketAddr,
+    server_addr: str,
+    code: str,
+    is_reconnect: bool,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    mute_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> WatchAttemptResult needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
     let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
     let fd = match move fd_res {
         .Ok(f) => f
         .Err(_) => {
-            push_event(ev_sink, .SessionEnded { message: "nao foi possivel conectar em $server_addr", is_error: true })
-            return
+            if is_reconnect {
+                return .NetworkDrop { had_joined: true }
+            }
+            return .Stopped { message: "nao foi possivel conectar em $server_addr", is_error: true }
         }
     }
     defer std.sys.Net.close_quiet(move fd)
@@ -1005,24 +1096,23 @@ priv fn run_watch_session(
     let reader = protocol.ConnReader.new()
 
     if (try protocol.send_message(fd, .JoinRoom { code: code.clone() }, mut tx)).is_err() {
-        push_event(ev_sink, .SessionEnded { message: "falha ao entrar na sala", is_error: true })
-        return
+        return .NetworkDrop { had_joined: is_reconnect }
     }
 
     let first_opt: Option<protocol.Message> = try reader.read_message(fd)
     let .Some(first) = first_opt else {
-        push_event(ev_sink, .SessionEnded { message: "servidor fechou a conexao", is_error: true })
-        return
+        return .NetworkDrop { had_joined: is_reconnect }
     }
     let (joined_code, initial_viewers) = match move first {
         .Joined { code: jc, viewers } => (jc, viewers)
-        .Error { message, .. } => {
-            push_event(ev_sink, .SessionEnded { message, is_error: true })
-            return
+        .Error { code: err_code, message } => {
+            if is_reconnect && err_code == protocol.ERR_ROOM_NOT_FOUND {
+                return .NetworkDrop { had_joined: true }
+            }
+            return .Stopped { message, is_error: true }
         }
         _ => {
-            push_event(ev_sink, .SessionEnded { message: "resposta inesperada do servidor", is_error: true })
-            return
+            return .Stopped { message: "resposta inesperada do servidor", is_error: true }
         }
     }
 
@@ -1046,7 +1136,6 @@ priv fn run_watch_session(
     let udp_active = udp_fd_opt.is_some()
     push_event(ev_sink, .WatchJoined { code: joined_code, viewers: initial_viewers, udp_active })
 
-    // Register BOTH TCP control socket AND UDP media socket on the same OS Poller (<10us wakeup!).
     let poller_res = try std.sys.Poll.open()
     let has_poller = false
     let poller_box: Vec<std.sys.Poller> = []
@@ -1080,8 +1169,7 @@ priv fn run_watch_session(
 
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
-            push_event(ev_sink, .SessionEnded { message: "voce saiu da transmissao", is_error: false })
-            return
+            return .Stopped { message: "voce saiu da transmissao", is_error: false }
         }
 
         let tile_batch = Vec.new<(u64, u32, u32, u8, Vec<u8>)>()
@@ -1089,7 +1177,6 @@ priv fn run_watch_session(
         let latest_jpeg: Option<(u64, u32, u32, u8, Vec<u8>)> = .None
         let need_pli = false
 
-        // 1) Drain incoming UDP media datagrams first (low-latency fast path!).
         if udp_fd_opt is .Some(ufd) {
             loop {
                 udp_rx.clear()
@@ -1101,9 +1188,7 @@ priv fn run_watch_session(
                             .Media { meta, payload_offset } => {
                                 let ev = udp_reasm.push(meta, udp_rx.view_range(payload_offset, udp_rx.len()))
                                 if ev is .Complete { seq, width, height, codec, data, dropped_prev } {
-                                    if dropped_prev {
-                                        need_pli = true
-                                    }
+                                    if dropped_prev { need_pli = true }
                                     if codec == protocol.CODEC_TILE_KEY {
                                         tile_batch.clear()
                                         tile_batch.push((seq, width, height, codec, move data))
@@ -1144,7 +1229,6 @@ priv fn run_watch_session(
             }
         }
 
-        // Send rate-limited PLI (RequestKeyframe) over reliable TCP if UDP packet loss occurred.
         if need_pli {
             let now_ns = std.sys.Clock.now()
             if now_ns >= last_pli_ns + 750_000_000 {
@@ -1155,7 +1239,6 @@ priv fn run_watch_session(
             }
         }
 
-        // 2) Drain TCP control messages (and TCP fallback frames / initial keyframe).
         loop {
             let msg_opt: Option<Option<protocol.Message>> = try reader.try_read_message(fd)
             match move msg_opt {
@@ -1199,18 +1282,15 @@ priv fn run_watch_session(
                     let _ = write_all_nb(fd, tx, stop_flag)
                 }
                 .Some(.Some(.StopShare)) => {
-                    push_event(ev_sink, .SessionEnded { message: "transmissao encerrada pelo apresentador", is_error: false })
-                    return
+                    return .Stopped { message: "transmissao encerrada pelo apresentador", is_error: false }
                 }
                 .Some(.Some(.Error { message, .. })) => {
-                    push_event(ev_sink, .SessionEnded { message, is_error: true })
-                    return
+                    return .Stopped { message, is_error: true }
                 }
                 .Some(.Some(_)) => ()
                 .Some(.None) => break
                 .None => {
-                    push_event(ev_sink, .SessionEnded { message: "conexao encerrada pelo servidor", is_error: true })
-                    return
+                    return .NetworkDrop { had_joined: true }
                 }
             }
         }
@@ -1241,11 +1321,10 @@ priv fn run_watch_session(
         } else if !h264_batch.is_empty() {
             handled_any = true
             if !platform_supports_h264() {
-                push_event(ev_sink, .SessionEnded {
+                return .Stopped {
                     message: "host esta em modo H.264 Linux; peca para selecionar codec BLOOD LZ4"
                     is_error: true
-                })
-                return
+                }
             }
             if !h264_dec.is_open() {
                 if H264Decoder.open() is .Some(opened) {
@@ -1314,6 +1393,69 @@ priv fn run_watch_session(
             } else {
                 let slept = try std.tasks.sleep(std.time.millis(2))
                 if slept.is_err() {
+                    return .Stopped { message: "voce saiu da transmissao", is_error: false }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_watch_session(
+    server_addr: str,
+    raw_code: str,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    mute_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let norm_res = try protocol.normalize_code(raw_code)
+    let code = match move norm_res {
+        .Ok(c) => c
+        .Err(_) => {
+            push_event(ev_sink, .SessionEnded { message: "codigo invalido: digite 6 letras/numeros", is_error: true })
+            return
+        }
+    }
+
+    let pretty = protocol.format_code(code)
+    push_event(ev_sink, .Connecting { message: "conectando a sala $pretty..." })
+
+    let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
+    let .Some(addr) = addr_opt else {
+        push_event(ev_sink, .SessionEnded { message: "endereco do servidor invalido: $server_addr", is_error: true })
+        return
+    }
+
+    let is_reconnect = false
+    let attempt: u64 = 0
+    loop {
+        let res = run_watch_once(addr, server_addr, code, is_reconnect, ev_sink, recycle_ch, mute_flag, stop_flag)
+        match move res {
+            .Stopped { message, is_error } => {
+                push_event(ev_sink, .SessionEnded { message, is_error })
+                return
+            }
+            .NetworkDrop { had_joined } => {
+                if !had_joined {
+                    push_event(ev_sink, .SessionEnded { message: "conexao perdida com o servidor", is_error: true })
+                    return
+                }
+                if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+                    push_event(ev_sink, .SessionEnded { message: "voce saiu da transmissao", is_error: false })
+                    return
+                }
+                is_reconnect = true
+                attempt += 1
+                if attempt > 12 {
+                    push_event(ev_sink, .SessionEnded { message: "conexao encerrada apos varias tentativas de reconexao", is_error: true })
+                    return
+                }
+                let wait_ms = reconnect_backoff_ms(attempt)
+                push_event(ev_sink, .Connecting {
+                    message: "conexao instavel · reconectando a sala $pretty (tentativa $attempt/12)..."
+                })
+                if !sleep_cancellable_ms(wait_ms, stop_flag) {
+                    push_event(ev_sink, .SessionEnded { message: "voce saiu da transmissao", is_error: false })
                     return
                 }
             }

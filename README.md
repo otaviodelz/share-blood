@@ -112,4 +112,13 @@ blood build app.main -o ./share-blood-app
 blood build app.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-app-ir
 ```
 
-O workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) executa `blood check`, `blood test` e compila binários nativos em `ubuntu-latest` e `windows-latest`.
+O workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) executa `blood check`, `blood test`, compila o servidor Linux portátil (`BLOOD_CPU=generic`) e os executáveis standalone Windows (`.exe` sem DLLs de terceiros), e publica uma **GitHub Release automática** sempre que você enviar uma tag `v*`:
+
+```sh
+git tag v0.1.0
+git push origin main --tags
+```
+
+### Reconexão automática
+- Se o Wi-Fi do **apresentador** oscilar, o servidor mantém a sala ativa por **30 segundos** sem desconectar os espectadores; o apresentador reconecta automaticamente com o **mesmo código** (`ReconnectHost`) e o vídeo/áudio retomam sozinhos.
+- Se a internet do **espectador** piscar, o app tenta reconectar automaticamente na mesma sala com backoff progressivo (`1s → 2s → 3s → 5s`) até a conexão voltar.

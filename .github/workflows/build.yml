@@ -1,9 +1,13 @@
-name: Build & Test (Linux + Windows)
+name: Build, Test & Release (Linux + Windows)
 
 on:
   push:
     branches: [main, perf/optimize-pipeline]
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: write
 
 jobs:
   linux:
@@ -11,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native Linux deps (Clang, SDL3/FreeType/FFmpeg dev)
+      - name: Install native Linux deps (Clang, FreeType, FFmpeg dev)
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libfreetype-dev libavcodec-dev libavutil-dev curl
@@ -28,13 +32,23 @@ jobs:
           blood check
           blood test
 
-      - name: Build relay server
-        run: blood build server.main -o share-blood-server
+      - name: Build portable Linux VPS relay server (BLOOD_CPU=generic)
+        run: |
+          BLOOD_CPU=generic blood build server.main -o share-blood-server-linux-x64
+          cp server/share-blood-server.service share-blood-server.service
 
       - name: Verify Windows LLVM IR cross-target emission
         run: |
           blood build server.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-server-ir
           blood build app.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/win-app-ir
+
+      - name: Upload Linux server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-blood-linux-x64
+          path: |
+            share-blood-server-linux-x64
+            share-blood-server.service
 
   windows:
     runs-on: windows-latest
@@ -54,13 +68,33 @@ jobs:
           blood pkg fetch
           blood check
           blood test
-          blood build server.main -o share-blood-server.exe
-          blood build app.main -o share-blood-app.exe
+          blood build server.main -o share-blood-server-windows-x64.exe
+          blood build app.main -o share-blood-app-windows-x64.exe
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: share-blood-windows-x64
           path: |
-            share-blood-server.exe
-            share-blood-app.exe
+            share-blood-server-windows-x64.exe
+            share-blood-app-windows-x64.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create GitHub Release with Linux + Windows binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/share-blood-server-linux-x64
+            release-files/share-blood-server.service
+            release-files/share-blood-server-windows-x64.exe
+            release-files/share-blood-app-windows-x64.exe

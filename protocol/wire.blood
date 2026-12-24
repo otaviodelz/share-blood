@@ -20,6 +20,7 @@ pub const TAG_HELLO_HOST_AUTH: u8 = 11
 pub const TAG_UDP_READY: u8 = 12
 pub const TAG_REQUEST_KEYFRAME: u8 = 13
 pub const TAG_AUDIO: u8 = 14
+pub const TAG_RECONNECT_HOST: u8 = 15
 
 pub const CODEC_JPEG: u8 = 1
 pub const CODEC_PNG: u8 = 2
@@ -52,6 +53,7 @@ pub enum WireError {
 pub enum Message {
     HelloHost
     HelloHostAuth { password: str }
+    ReconnectHost { code: str, password: str }
     RoomCreated { code: str }
     JoinRoom { code: str }
     Joined { code: str, viewers: u32 }
@@ -99,6 +101,12 @@ pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
         .HelloHost => push_header(mut out, TAG_HELLO_HOST, 0)
         .HelloHostAuth { password } => {
             push_header(mut out, TAG_HELLO_HOST_AUTH, password.len())
+            out.push_str(password)
+        }
+        .ReconnectHost { code, password } => {
+            push_header(mut out, TAG_RECONNECT_HOST, 1 + code.len() + password.len())
+            out.push_byte(code.len().to_u8())
+            out.push_str(code)
             out.push_str(password)
         }
         .RoomCreated { code } => {
@@ -207,6 +215,18 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
         TAG_HELLO_HOST_AUTH => {
             let password = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
             .HelloHostAuth { password }
+        }
+        TAG_RECONNECT_HOST => {
+            if payload.len() < 1 {
+                fail .TruncatedPayload
+            }
+            let clen = payload[0].to_u64()
+            if 1 + clen > payload.len() {
+                fail .TruncatedPayload
+            }
+            let code = std.text.from_utf8_slice(payload[1..(1 + clen)]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            let password = std.text.from_utf8_slice(payload[(1 + clen)..]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .ReconnectHost { code, password }
         }
         TAG_ROOM_CREATED => {
             let code = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }

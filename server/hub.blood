@@ -4,6 +4,7 @@ pub const MAX_GOP_FRAMES: u64 = 128
 pub const MAX_AUDIO_RING: u64 = 16
 pub const DEFAULT_MAX_ROOMS: u64 = 64
 pub const DEFAULT_MAX_VIEWERS: u32 = 20
+pub const HOST_RECONNECT_GRACE_NS: u64 = 30_000_000_000
 
 /// One pre-encoded wire packet inside an active GOP ring, zero-copy shared across viewers.
 pub linear struct GopPacket {
@@ -55,6 +56,8 @@ priv fn random_u64() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
 pub linear struct Room {
     pub code: str
     pub active: bool
+    pub host_connected: bool
+    pub detached_at_ns: u64
     pub viewer_count: u32
     pub frame_seq: u64
     pub host_udp_token: u64
@@ -199,6 +202,8 @@ pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { st
             let room = Room {
                 code: code.clone()
                 active: true
+                host_connected: true
+                detached_at_ns: 0
                 viewer_count: 0
                 frame_seq: 0
                 host_udp_token: host_token
@@ -604,6 +609,91 @@ pub fn Hub.viewer_count(hub: Hub, code: str) -> Option<u32> {
         .Some(r.viewer_count)
     } else {
         .None
+    }
+}
+
+/// Temporarily detaches a host after an unexpected disconnect so viewers stay connected
+/// while the host auto-reconnects within `HOST_RECONNECT_GRACE_NS` (30s).
+/// If there are no viewers waiting, closes the room immediately.
+pub fn Hub.detach_host(mut hub: Hub, code: str, now_ns: u64) {
+    let .Some(slot_v) = hub.index.get_view(code) else { return }
+    let slot = slot_v.to_owned()
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return }
+    let _ = hub.host_tokens.remove(room.host_udp_token)
+    room.host_udp_token = 0
+    room.host_udp_addr = .None
+    if room.viewer_count == 0 {
+        let _ = hub.index.remove(code)
+        hub.free_slots.push(slot)
+        release_room(move room)
+        return
+    }
+    room.host_connected = false
+    room.detached_at_ns = now_ns
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+}
+
+/// Reattaches a reconnecting host to an existing room (preserving the exact share code and viewers!),
+/// issuing a fresh 64-bit UDP host token and triggering an immediate keyframe request.
+pub fn Hub.reattach_host(mut hub: Hub, raw_code: str) -> Option<(str, u64)> needs { std.sys.Random } fails { std.os.Errno } {
+    let code = match (try protocol.normalize_code(raw_code)).ok() {
+        .Some(c) => c
+        .None => return .None
+    }
+    let .Some(slot_v) = hub.index.get_view(code) else { return .None }
+    let slot = slot_v.to_owned()
+    let new_tok = random_u64()?
+    let prev = std.mem.replace(mut hub.slots[slot], .None)
+    let .Some(room) = move prev else { return .None }
+    if !room.active || room.host_connected {
+        let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+        match move old_none { .Some(r) => release_room(move r), .None => () }
+        return .None
+    }
+    room.host_connected = true
+    room.detached_at_ns = 0
+    room.host_udp_token = new_tok
+    room.host_udp_addr = .None
+    room.keyframe_req_seq += 1
+    room.udp_reasm.reset()
+    pulse_room_notify(mut room)
+    let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+    match move old_none { .Some(r) => release_room(move r), .None => () }
+    hub.host_tokens.insert(new_tok, slot)
+    .Some((code, new_tok))
+}
+
+/// Expires detached rooms whose host failed to reconnect within `grace_ns`.
+pub fn Hub.expire_detached_rooms(mut hub: Hub, now_ns: u64, grace_ns: u64) {
+    let n = hub.slots.len()
+    for slot in 0..n {
+        let prev = std.mem.replace(mut hub.slots[slot], .None)
+        match move prev {
+            .None => ()
+            .Some(room) => {
+                let expired = room.active && !room.host_connected && now_ns >= room.detached_at_ns + grace_ns
+                if expired {
+                    let _ = hub.host_tokens.remove(room.host_udp_token)
+                    if room.viewer_count == 0 {
+                        let _ = hub.index.remove(room.code)
+                        hub.free_slots.push(slot)
+                        release_room(move room)
+                        continue
+                    }
+                    room.active = false
+                    let old_single = std.mem.replace(mut room.single_packet, .None)
+                    release_opt_packet(move old_single)
+                    drain_gop(mut room.gop)
+                    drain_gop(mut room.audio_ring)
+                    pulse_room_notify(mut room)
+                }
+                let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
+                match move old_none { .Some(r) => release_room(move r), .None => () }
+            }
+        }
     }
 }
 

@@ -127,7 +127,7 @@ priv fn open_udp_socket(host: str, port: u16) -> Option<std.os.Fd> needs { std.s
     .Some(move fd)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
     let env_pass = std.sys.Env.var("SB_PASSWORD") ?? ""
     let args = std.os.args()

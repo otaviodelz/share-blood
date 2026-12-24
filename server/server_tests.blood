@@ -487,3 +487,74 @@ test "relay enforces host password, max_viewers, UDP media forwarding, and PLI k
         }
     }
 }
+
+test "host unexpected drop keeps room alive so host can reconnect with the exact same code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let srv = fork {
+                let _ = try serve_listener(listener, 8, false)
+            }
+            defer {
+                tok.cancel()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let tx = std.bytes.Bytes.new()
+
+            // 1) Host creates room, Viewer joins, then Host drops TCP abruptly (NO StopShare!).
+            let code = ""
+            let v1 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move v1)
+            let v1_r = protocol.ConnReader.new()
+            {
+                let h1 = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move h1)
+                let h1_r = protocol.ConnReader.new()
+                protocol.send_message(h1, .HelloHost, mut tx)?
+                let created = h1_r.read_message(h1)?
+                let .RoomCreated { code: c } = move created else { assert false; return }
+                code = c
+
+                protocol.send_message(v1, .JoinRoom { code: code.clone() }, mut tx)?
+                let j1 = v1_r.read_message(v1)?
+                assert j1 is .Joined { viewers: 1, .. }
+            }
+            let _ = try std.tasks.sleep(std.time.millis(60))
+
+            // 3) Host reconnects with ReconnectHost using the SAME room code!
+            let h2 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move h2)
+            let h2_r = protocol.ConnReader.new()
+            protocol.send_message(h2, .ReconnectHost { code: code.clone(), password: "" }, mut tx)?
+            let rec = h2_r.read_message(h2)?
+            let .RoomCreated { code: same_code } = move rec else { assert false; return }
+            assert same_code == code
+
+            // 4) Reconnected host publishes a frame -> Viewer receives it seamlessly without rejoining!
+            let payload: Vec<u8> = b"\xff\xd8RESUMED_FRAME\xff\xd9"
+            protocol.send_message(
+                h2,
+                .Frame { seq: 10, width: 1280, height: 720, codec: protocol.CODEC_JPEG, data: payload },
+                mut tx
+            )?
+            let got_resumed = false
+            for _ in 0..6 {
+                let m = v1_r.read_message(v1)?
+                if m is .Frame { seq: 10, width: 1280, height: 720, .. } {
+                    got_resumed = true
+                    break
+                }
+            }
+            assert got_resumed
+        }
+    }
+}
