@@ -1,6 +1,6 @@
 namespace server
 
-pub const MAX_GOP_FRAMES: u64 = 128
+pub const MAX_GOP_FRAMES: u64 = 180
 pub const MAX_AUDIO_RING: u64 = 16
 pub const DEFAULT_MAX_ROOMS: u64 = 5
 pub const DEFAULT_MAX_VIEWERS: u32 = 20
@@ -62,6 +62,8 @@ pub linear struct Room {
     pub frame_seq: u64
     pub host_udp_token: u64
     pub host_udp_addr: Option<std.sys.SocketAddr>
+    pub host_uses_udp: bool
+    pub gop_corrupted: bool
     pub keyframe_req_seq: u64
     pub udp_viewers: Vec<UdpPeer>
     pub udp_reasm: protocol.UdpReassembler
@@ -98,17 +100,19 @@ priv fn store_packet_in_room(mut room: Room, codec: u8, move packet: Vec<u8>) {
     let shared_pkt = Shared.new(move packet)
 
     if codec == protocol.CODEC_H264_KEY || codec == protocol.CODEC_TILE_KEY {
+        room.gop_corrupted = false
         drain_gop(mut room.gop)
         let old_single = std.mem.replace(mut room.single_packet, .None)
         release_opt_packet(move old_single)
         room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
     } else if codec == protocol.CODEC_H264_DELTA || codec == protocol.CODEC_TILE_DELTA {
-        if !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
+        if !room.gop_corrupted && !room.gop.is_empty() && room.gop.len() < MAX_GOP_FRAMES {
             room.gop.push_linear(GopPacket { seq: next_seq, packet: move shared_pkt })
         } else {
             Shared.release(move shared_pkt)
         }
     } else {
+        room.gop_corrupted = false
         drain_gop(mut room.gop)
         let old_single = std.mem.replace(mut room.single_packet, .Some(move shared_pkt))
         release_opt_packet(move old_single)
@@ -208,6 +212,8 @@ pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { st
                 frame_seq: 0
                 host_udp_token: host_token
                 host_udp_addr: .None
+                host_uses_udp: false
+                gop_corrupted: false
                 keyframe_req_seq: 0
                 udp_viewers: []
                 udp_reasm: protocol.UdpReassembler.new()
@@ -405,6 +411,27 @@ pub fn Hub.viewer_has_udp(hub: Hub, code: str, viewer_token: u64) -> bool {
     false
 }
 
+/// Returns `true` when video should skip TCP relay for this viewer because BOTH
+/// the viewer has registered UDP AND the host is actively streaming video over UDP.
+pub fn Hub.viewer_uses_udp_video(hub: Hub, code: str, viewer_token: u64) -> bool {
+    if viewer_token == 0 {
+        return false
+    }
+    let .Some(slot_v) = hub.index.get_view(code) else { return false }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return false }
+    let .Some(r) = hub.slots[slot] else { return false }
+    if !r.host_uses_udp {
+        return false
+    }
+    for p in r.udp_viewers {
+        if p.token == viewer_token && p.addr.is_some() {
+            return true
+        }
+    }
+    false
+}
+
 /// Records a viewer keyframe request (PLI) for `code` so the host emits an immediate keyframe.
 pub fn Hub.request_keyframe(mut hub: Hub, code: str) {
     let .Some(slot_v) = hub.index.get_view(code) else { return }
@@ -467,6 +494,7 @@ pub fn Hub.ingest_udp_fragment(
         return out
     }
 
+    room.host_uses_udp = true
     let udp_active: u64 = 0
     for p in room.udp_viewers {
         if p.addr is .Some(a) {
@@ -479,11 +507,23 @@ pub fn Hub.ingest_udp_fragment(
     let is_key = meta.codec == protocol.CODEC_H264_KEY || meta.codec == protocol.CODEC_TILE_KEY
     if has_tcp_only_viewers || is_key {
         let ev = room.udp_reasm.push(meta, payload)
-        if ev is .Complete { seq, width, height, codec, data, .. } {
-            let wire = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
-            protocol.encode_frame_raw(seq, width, height, codec, data, mut wire)
-            let pkt = std.bytes.Bytes.into_vec(move wire)
-            store_packet_in_room(mut room, codec, move pkt)
+        if ev is .Complete { seq, width, height, codec, data, dropped_prev } {
+            let is_frame_key = codec == protocol.CODEC_H264_KEY || codec == protocol.CODEC_TILE_KEY
+            if is_frame_key {
+                room.gop_corrupted = false
+            } else if dropped_prev {
+                // Prior UDP frame dropped fragments before this delta:
+                // suppress orphaned P-frames/deltas for TCP/Web viewers until the next clean keyframe!
+                room.gop_corrupted = true
+                room.keyframe_req_seq += 1
+                pulse_room_notify(mut room)
+            }
+            if is_frame_key || !room.gop_corrupted {
+                let wire = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN + protocol.FRAME_META_LEN + data.len())
+                protocol.encode_frame_raw(seq, width, height, codec, data, mut wire)
+                let pkt = std.bytes.Bytes.into_vec(move wire)
+                store_packet_in_room(mut room, codec, move pkt)
+            }
         }
     }
 
@@ -591,6 +631,7 @@ pub fn Hub.publish_frame(mut hub: Hub, code: str, codec: u8, move packet: Vec<u8
         return .None
     }
 
+    room.host_uses_udp = false
     let viewers = room.viewer_count
     store_packet_in_room(mut room, codec, move packet)
     let old_none = std.mem.replace(mut hub.slots[slot], .Some(move room))
@@ -623,6 +664,7 @@ pub fn Hub.detach_host(mut hub: Hub, code: str, now_ns: u64) {
     let _ = hub.host_tokens.remove(room.host_udp_token)
     room.host_udp_token = 0
     room.host_udp_addr = .None
+    room.host_uses_udp = false
     if room.viewer_count == 0 {
         let _ = hub.index.remove(code)
         hub.free_slots.push(slot)
@@ -657,6 +699,8 @@ pub fn Hub.reattach_host(mut hub: Hub, raw_code: str) -> Option<(str, u64)> need
     room.detached_at_ns = 0
     room.host_udp_token = new_tok
     room.host_udp_addr = .None
+    room.host_uses_udp = false
+    room.gop_corrupted = true
     room.keyframe_req_seq += 1
     room.udp_reasm.reset()
     pulse_room_notify(mut room)

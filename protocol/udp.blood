@@ -211,6 +211,56 @@ pub fn udp_send_frame(
     true
 }
 
+/// Paced UDP frame sender: yields 1ms every 16 datagrams (~150 Mbps ceiling) and retries
+/// transient `WouldBlock` so large keyframes/tile bursts never overflow 212 KB default OS UDP buffers.
+pub fn udp_send_frame_paced(
+    fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    token: u64,
+    seq: u64,
+    width: u32,
+    height: u32,
+    codec: u8,
+    payload: [u8],
+    mut dgram_buf: std.bytes.Bytes
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let total_len = payload.len()
+    let fcount = udp_frag_count(total_len)
+    if fcount == 0 {
+        return false
+    }
+    for i in 0u64..fcount.to_u64() {
+        let start = i * UDP_MAX_CHUNK
+        let end_raw = start + UDP_MAX_CHUNK
+        let end: u64 = if end_raw < total_len { end_raw } else { total_len }
+        let chunk = if start < total_len { payload[start..end] } else { payload[0..0] }
+        encode_udp_fragment(token, seq, width, height, codec, i.to_u16(), fcount, chunk, mut dgram_buf)
+        let retries: u64 = 0
+        loop {
+            let res = try std.sys.Net.send_to(fd, addr, dgram_buf.view_of())
+            match move res {
+                .Ok(_) => break
+                .Err(e) => {
+                    if e.kind is .WouldBlock && retries < 8 {
+                        retries += 1
+                        if (try std.tasks.sleep(std.time.millis(1))).is_err() {
+                            return false
+                        }
+                        continue
+                    }
+                    return false
+                }
+            }
+        }
+        if (i + 1) < fcount.to_u64() && ((i + 1) % 16) == 0 {
+            if (try std.tasks.sleep(std.time.millis(1))).is_err() {
+                return false
+            }
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Sliding-window UDP frame reassembler (tolerates out-of-order packets & reports gaps!)
 // ---------------------------------------------------------------------------

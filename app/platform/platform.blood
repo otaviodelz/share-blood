@@ -126,8 +126,8 @@ pub fn capture_profile(quality: u8) -> CaptureProfile {
             scale_str: "0.4"
             jpeg_q_str: "60"
             stream_size: "960x540"
-            stream_kbps_30: "2500"
-            stream_kbps_60: "4500"
+            stream_kbps_30: "3000"
+            stream_kbps_60: "5000"
             ffmpeg_q: "8"
             max_w: 960
             label: "Rapida"
@@ -137,8 +137,8 @@ pub fn capture_profile(quality: u8) -> CaptureProfile {
             scale_str: "0.7"
             jpeg_q_str: "82"
             stream_size: "1600x900"
-            stream_kbps_30: "6000"
-            stream_kbps_60: "10000"
+            stream_kbps_30: "8000"
+            stream_kbps_60: "14000"
             ffmpeg_q: "4"
             max_w: 1600
             label: "Alta"
@@ -148,8 +148,8 @@ pub fn capture_profile(quality: u8) -> CaptureProfile {
             scale_str: "1.0"
             jpeg_q_str: "85"
             stream_size: ""
-            stream_kbps_30: "12000"
-            stream_kbps_60: "16000"
+            stream_kbps_30: "15000"
+            stream_kbps_60: "22000"
             ffmpeg_q: "4"
             max_w: 0
             label: "Nativa"
@@ -159,8 +159,8 @@ pub fn capture_profile(quality: u8) -> CaptureProfile {
             scale_str: "0.5"
             jpeg_q_str: "72"
             stream_size: "1280x720"
-            stream_kbps_30: "4000"
-            stream_kbps_60: "7000"
+            stream_kbps_30: "5000"
+            stream_kbps_60: "8500"
             ffmpeg_q: "6"
             max_w: 1280
             label: "Media"

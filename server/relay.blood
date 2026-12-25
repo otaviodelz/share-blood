@@ -478,10 +478,13 @@ priv fn handle_viewer_session(
             break
         }
 
-        let using_udp = Shared.with_mutex(hub) { mut h =>
+        let using_udp_audio = Shared.with_mutex(hub) { mut h =>
             h.viewer_has_udp(code, viewer_token)
         }
-        if !using_udp {
+        let using_udp_video = Shared.with_mutex(hub) { mut h =>
+            h.viewer_uses_udp_video(code, viewer_token)
+        }
+        if !using_udp_audio {
             let audio_opt = Shared.with_mutex(hub) { mut h =>
                 h.poll_viewer_audio(code, last_audio_seq)
             }
@@ -522,7 +525,7 @@ priv fn handle_viewer_session(
                 }
                 match move frame_packet {
                     .Some(shared_pkt) => {
-                        let send_over_tcp = !using_udp || last_seq == 0
+                        let send_over_tcp = !using_udp_video || last_seq == 0
                         last_seq = frame_seq
                         let sent_ok = if send_over_tcp {
                             shared_pkt.with({ bytes =>
@@ -550,7 +553,7 @@ priv fn handle_viewer_session(
                     continue
                 }
                 // Wait up to 40ms (or instant WaitFlag wakeup on frame/event) so PLI reads stay snappy.
-                let wait_ns: u64 = if using_udp { 40_000_000 } else { 200_000_000 }
+                let wait_ns: u64 = if using_udp_video { 40_000_000 } else { 200_000_000 }
                 let woke = wait_flag.with({ f => f.wait_cancel(.Some(wait_ns)) })
                 Shared.release(move wait_flag)
                 if std.tasks.scope_cancelled() {
@@ -559,7 +562,7 @@ priv fn handle_viewer_session(
                 }
                 if !woke {
                     keepalive_ticks += 1
-                    let limit: u64 = if using_udp { 100 } else { 20 }
+                    let limit: u64 = if using_udp_video { 100 } else { 20 }
                     if keepalive_ticks >= limit {
                         keepalive_ticks = 0
                         if !send_msg_nb(fd, .Ping { nonce: last_seq }, mut scratch) {

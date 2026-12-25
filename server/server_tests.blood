@@ -703,3 +703,63 @@ test "end-to-end WebSocket browser viewer receives live video frame and audio fr
         }
     }
 }
+
+test "hub suppresses orphaned H.264 deltas after UDP frame loss until next clean keyframe" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        defer hub.close()
+        let .Some((code, host_tok)) = hub.create_room_with_token()? else { assert false; return }
+        // Web/TCP viewer (no UDP registered) so hub bridges UDP fragments into room.gop.
+        assert hub.join_room(code) == .Some(1)
+        let kf_before = match hub.host_status(code) { .Some((_, kf)) => kf, .None => 0 }
+
+        // 1) Keyframe seq=1 arrives complete -> published to room.gop.
+        let m1 = protocol.UdpMediaMeta {
+            codec: protocol.CODEC_H264_KEY, token: host_tok, seq: 1, width: 1280, height: 720, frag_idx: 0, frag_count: 1
+        }
+        let _ = hub.ingest_udp_fragment(host_tok, m1, b"KEY1")
+        let s1: u64 = 0
+        match hub.poll_viewer(code, 0) {
+            .Active { frame_seq, frame_packet, wait_flag, .. } => {
+                s1 = frame_seq
+                match move frame_packet { .Some(p) => Shared.release(move p), .None => assert false }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
+
+        // 2) Delta seq=2 loses fragment 1/2 (never completes), then Delta seq=3 arrives complete.
+        let m2a = protocol.UdpMediaMeta {
+            codec: protocol.CODEC_H264_DELTA, token: host_tok, seq: 2, width: 1280, height: 720, frag_idx: 0, frag_count: 2
+        }
+        let _ = hub.ingest_udp_fragment(host_tok, m2a, b"D2_PART0")
+        let m3 = protocol.UdpMediaMeta {
+            codec: protocol.CODEC_H264_DELTA, token: host_tok, seq: 3, width: 1280, height: 720, frag_idx: 0, frag_count: 1
+        }
+        let _ = hub.ingest_udp_fragment(host_tok, m3, b"D3_ORPHAN")
+
+        // Orphaned delta MUST NOT be delivered to Web/TCP viewers (prevents H.264 smearing!) and PLI must bump.
+        match hub.poll_viewer(code, s1) {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet { .Some(p) => { Shared.release(move p); assert false }, .None => assert true }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
+        let kf_after = match hub.host_status(code) { .Some((_, kf)) => kf, .None => 0 }
+        assert kf_after > kf_before
+
+        // 3) Next clean keyframe seq=4 arrives -> GOP recovers immediately!
+        let m4 = protocol.UdpMediaMeta {
+            codec: protocol.CODEC_H264_KEY, token: host_tok, seq: 4, width: 1280, height: 720, frag_idx: 0, frag_count: 1
+        }
+        let _ = hub.ingest_udp_fragment(host_tok, m4, b"KEY2")
+        match hub.poll_viewer(code, s1) {
+            .Active { frame_packet, wait_flag, .. } => {
+                match move frame_packet { .Some(p) => Shared.release(move p), .None => assert false }
+                Shared.release(move wait_flag)
+            }
+            .Closed => assert false
+        }
+    }
+}

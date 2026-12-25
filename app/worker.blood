@@ -252,7 +252,7 @@ priv fn transmit_bgra_tile_frame(
             let sent_udp = false
             if udp_opt is .Some(ufd) {
                 let payload_view = tx.view_range(frame_hdr_total, tx.len())
-                if protocol.udp_send_frame(ufd, udp_target, udp_token, seq, width, height, codec, payload_view, mut udp_dgram) {
+                if protocol.udp_send_frame_paced(ufd, udp_target, udp_token, seq, width, height, codec, payload_view, mut udp_dgram) {
                     sent_udp = true
                 }
             }
@@ -305,13 +305,13 @@ priv fn transmit_bgra_tile_frame(
 priv fn win_bitrate_bps(quality: u8, fps: u8) -> u32 {
     let is60 = fps >= 60
     if quality == QUALITY_FAST {
-        if is60 { 4_500_000 } else { 2_500_000 }
+        if is60 { 5_000_000 } else { 3_000_000 }
     } else if quality == QUALITY_HIGH {
-        if is60 { 10_000_000 } else { 6_000_000 }
+        if is60 { 14_000_000 } else { 8_000_000 }
     } else if quality == QUALITY_NATIVE {
-        if is60 { 16_000_000 } else { 12_000_000 }
+        if is60 { 22_000_000 } else { 15_000_000 }
     } else {
-        if is60 { 7_000_000 } else { 4_000_000 }
+        if is60 { 8_500_000 } else { 5_000_000 }
     }
 }
 
@@ -348,30 +348,23 @@ priv fn transmit_win_h264_frame(
     seq += 1
     let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
 
-    let sent_udp = false
-    if udp_opt is .Some(ufd) {
-        let au_view = tx.view_range(hdr_total, tx.len())
-        if protocol.udp_send_frame(
-            ufd, udp_target, udp_token, seq,
-            h264_enc.width, h264_enc.height, codec,
-            au_view, mut udp_dgram
-        ) {
-            sent_udp = true
-        }
-    }
-    if !sent_udp {
-        tx.set(0, protocol.MAGIC_0)
-        tx.set(1, protocol.MAGIC_1)
-        tx.set(2, protocol.TAG_FRAME)
-        tx.set(3, 0)
-        tx.put_u32_be(4, (protocol.FRAME_META_LEN + payload_len).to_u32())
-        tx.put_u64_be(8, seq)
-        tx.put_u32_be(16, h264_enc.width)
-        tx.put_u32_be(20, h264_enc.height)
-        tx.set(24, codec)
-        if !write_all_nb(fd, tx, stop_flag) {
-            return false
-        }
+    // Always upload H.264 over lossless TCP (like RTMP) so zero UDP fragment loss ever
+    // corrupts P-frames / causes smearing; low-latency audio still uses UDP!
+    let _ = udp_opt
+    let _ = udp_target
+    let _ = udp_token
+    let _ = udp_dgram
+    tx.set(0, protocol.MAGIC_0)
+    tx.set(1, protocol.MAGIC_1)
+    tx.set(2, protocol.TAG_FRAME)
+    tx.set(3, 0)
+    tx.put_u32_be(4, (protocol.FRAME_META_LEN + payload_len).to_u32())
+    tx.put_u64_be(8, seq)
+    tx.put_u32_be(16, h264_enc.width)
+    tx.put_u32_be(20, h264_enc.height)
+    tx.set(24, codec)
+    if !write_all_nb(fd, tx, stop_flag) {
+        return false
     }
 
     let want_preview = preview_flag.with({ a => a.load(.Acquire) })
@@ -850,7 +843,8 @@ priv fn run_linux_capture_child(
                     }
                 }
             } else {
-                // Zero-alloc H.264 GPU passthrough mode (UDP primary, TCP fallback)!
+                // Zero-alloc H.264 GPU passthrough over lossless TCP (zero P-frame loss / smearing;
+                // audio still streams over low-latency UDP!).
                 tx.clear()
                 tx.resize(frame_hdr_total, 0)
                 let step = splitter.extract_into(avail, mut tx)
@@ -865,32 +859,19 @@ priv fn run_linux_capture_child(
                         child_frames += 1
                         let au_len = tx.len() - frame_hdr_total
                         let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
-                        let sent_udp = false
-                        if udp_opt is .Some(ufd) {
-                            let au_udp = tx.view_range(frame_hdr_total, tx.len())
-                            if protocol.udp_send_frame(
-                                ufd, udp_target, udp_token, seq,
-                                splitter.width, splitter.height, codec,
-                                au_udp, mut udp_dgram
-                            ) {
-                                sent_udp = true
-                            }
-                        }
-                        if !sent_udp {
-                            tx.set(0, protocol.MAGIC_0)
-                            tx.set(1, protocol.MAGIC_1)
-                            tx.set(2, protocol.TAG_FRAME)
-                            tx.set(3, 0)
-                            tx.put_u32_be(4, (protocol.FRAME_META_LEN + au_len).to_u32())
-                            tx.put_u64_be(8, seq)
-                            tx.put_u32_be(16, splitter.width)
-                            tx.put_u32_be(20, splitter.height)
-                            tx.set(24, codec)
+                        tx.set(0, protocol.MAGIC_0)
+                        tx.set(1, protocol.MAGIC_1)
+                        tx.set(2, protocol.TAG_FRAME)
+                        tx.set(3, 0)
+                        tx.put_u32_be(4, (protocol.FRAME_META_LEN + au_len).to_u32())
+                        tx.put_u64_be(8, seq)
+                        tx.put_u32_be(16, splitter.width)
+                        tx.put_u32_be(20, splitter.height)
+                        tx.set(24, codec)
 
-                            if !write_all_nb(fd, tx, stop_flag) {
-                                push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-                                return .Stopped
-                            }
+                        if !write_all_nb(fd, tx, stop_flag) {
+                            push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+                            return .Stopped
                         }
 
                         let want_preview = preview_flag.with({ a => a.load(.Acquire) })
@@ -1428,6 +1409,7 @@ priv fn run_watch_once(
     let h264_dec = PlatformH264Decoder.empty()
     defer h264_dec.close()
     let h264_got_key = false
+    let h264_last_seq: u64 = 0
     let audio_out = PlatformAudioOut.empty()
     let audio_opened = false
     defer audio_out.close()
@@ -1609,6 +1591,17 @@ priv fn run_watch_once(
                     let (seq, codec, pkt_bytes) = item
                     if codec == protocol.CODEC_H264_KEY {
                         h264_got_key = true
+                    } else if h264_got_key && h264_last_seq > 0 && seq > h264_last_seq + 1 {
+                        // Missing frame before delta: drop orphaned P-frames & wait for clean keyframe.
+                        h264_got_key = false
+                        let now_ns = std.sys.Clock.now()
+                        if now_ns >= last_pli_ns + 750_000_000 {
+                            last_pli_ns = now_ns
+                            tx.clear()
+                            protocol.encode(.RequestKeyframe, mut tx)
+                            let _ = write_all_nb(fd, tx, stop_flag)
+                        }
+                        continue
                     }
                     if !h264_got_key {
                         continue
@@ -1617,6 +1610,7 @@ priv fn run_watch_once(
                     if h264_dec.decode(pkt_bytes, mut frame_buf) is .Some((dw, dh, fmt)) {
                         last_decoded = .Some((seq, dw, dh, plen, fmt))
                     }
+                    h264_last_seq = seq
                 }
                 if last_decoded is .Some((seq, dw, dh, plen, fmt)) {
                     push_event(ev_sink, .FrameReady {
