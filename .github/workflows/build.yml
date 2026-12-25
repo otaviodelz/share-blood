@@ -52,8 +52,6 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    outputs:
-      artifact_id: ${{ steps.upload_win.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -151,7 +149,6 @@ jobs:
           Write-Host ("Verified PE header: Subsystem={0} (WINDOWS_GUI), CheckSum=0x{1:X8}" -f $subsystem, $checksum)
 
       - name: Upload Windows artifacts
-        id: upload_win
         uses: actions/upload-artifact@v4
         with:
           name: share-blood-windows-x64
@@ -208,38 +205,6 @@ jobs:
         with:
           path: release-files
           merge-multiple: true
-
-      - name: Sign Windows binaries via SignPath.io (Authenticode)
-        if: steps.version.outputs.skip != 'true' && env.SIGNPATH_TOKEN != '' && env.SIGNPATH_ORG != ''
-        env:
-          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'share-blood' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ needs.windows.outputs.artifact_id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-windows
-          parameters: |
-            version: ${{ steps.version.outputs.tag }}
-
-      - name: Apply SignPath-signed Windows binaries (when enabled)
-        if: steps.version.outputs.skip != 'true' && env.SIGNPATH_TOKEN != '' && env.SIGNPATH_ORG != ''
-        env:
-          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        run: |
-          shopt -s globstar nullglob
-          for z in signed-windows/**/*.zip signed-windows/*.zip; do
-            unzip -o "$z" -d signed-windows/extracted
-          done
-          for exe in signed-windows/**/share-blood-*-windows-x64.exe signed-windows/share-blood-*-windows-x64.exe; do
-            echo "Using SignPath-signed binary: $exe"
-            cp -f "$exe" "release-files/$(basename "$exe")"
-          done
 
       - name: Package Windows ZIP bundle and generate SHA256SUMS.txt
         if: steps.version.outputs.skip != 'true'

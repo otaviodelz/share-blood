@@ -135,12 +135,3 @@ git push origin main --tags
 ### Reconexão automática
 - Se o Wi-Fi do **apresentador** oscilar, o servidor mantém a sala ativa por **30 segundos** sem desconectar os espectadores; o apresentador reconecta automaticamente com o **mesmo código** (`ReconnectHost`) e o vídeo/áudio retomam sozinhos.
 - Se a internet do **espectador** piscar, o app tenta reconectar automaticamente na mesma sala com backoff progressivo (`1s → 2s → 3s → 5s`) até a conexão voltar.
-
-## Code Signing Policy (SignPath Foundation)
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Committers and Reviewers:** [@otaviodelz](https://github.com/otaviodelz)
-- **Approvers:** [@otaviodelz](https://github.com/otaviodelz)
-- **Build & Release Integrity:** All signed Windows binaries are built reproducibly on GitHub-hosted runners (`windows-latest`) from this public repository via [`.github/workflows/build.yml`](.github/workflows/build.yml) and published with `SHA256SUMS.txt`.
-- **Privacy Policy:** ShareBlood collects no telemetry, analytics, or personal data. Screen frames and audio are streamed solely to the user-configured relay server while an active room session is running and are never stored on disk.
