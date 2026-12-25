@@ -65,7 +65,6 @@ jobs:
       - name: Check, test, and build standalone Windows executables (zero third-party DLLs)
         shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
           blood pkg fetch
           if ($LASTEXITCODE -ne 0) {
             blood pkg update
@@ -73,7 +72,7 @@ jobs:
           }
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test
+          blood test --show-output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build server.main -o share-blood-server-windows-x64.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
