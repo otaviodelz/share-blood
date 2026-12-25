@@ -21,11 +21,20 @@ pub enum WorkerCmd {
 pub enum WorkerEvent {
     Connecting { message: str }
     ShareStarted { code: str, udp_active: bool }
+    SourceSwitched { label: str }
     WatchJoined { code: str, viewers: u32, udp_active: bool }
     ViewerCountUpdated { count: u32 }
     FrameSent { seq: u64, width: u32, height: u32, payload_bytes: u64 }
     FrameReady { seq: u64, width: u32, height: u32, payload_bytes: u64, format: FrameFormat, data: Vec<u8> }
     SessionEnded { message: str, is_error: bool }
+}
+
+priv fn describe_capture_target(target: CaptureTarget) -> str {
+    match target {
+        .FullScreen => "tela inteira"
+        .Portal => "portal"
+        .Window { entry } => entry.short_name()
+    }
 }
 
 priv fn push_event(ev_sink: std.sync.Sink<WorkerEvent>, move ev: WorkerEvent) {
@@ -404,7 +413,8 @@ priv fn win_tile_share_loop(
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
-    target: CaptureTarget,
+    mut cur_target: CaptureTarget,
+    switch_ch: std.sync.Channel<CaptureTarget>,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
@@ -435,6 +445,16 @@ priv fn win_tile_share_loop(
         }
         let t0 = std.sys.Clock.now()
 
+        // Non-blocking live source switch (keeps room, viewers, and TCP/UDP alive!).
+        while switch_ch.try_recv() is .Ok(next_target) {
+            cur_target = next_target
+            force_key = true
+            fail_streak = 0
+            enc.reset()
+            h264_enc.close()
+            push_event(ev_sink, .SourceSwitched { label: describe_capture_target(cur_target) })
+        }
+
         let poll_info = poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag)
         if poll_info.err_msg is .Some(err_msg) {
             push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
@@ -444,7 +464,7 @@ priv fn win_tile_share_loop(
             force_key = true
         }
 
-        let cap_opt = platform_capture_win_bgra(target, mut raw_bgra)
+        let cap_opt = platform_capture_win_bgra(cur_target, mut raw_bgra)
         match cap_opt {
             .Some((sw, sh)) => {
                 fail_streak = 0
@@ -611,8 +631,16 @@ priv fn linux_audio_capture_task(
     }
 }
 
-/// Linux streaming loop supporting BOTH `H.264 GPU` and `BLOOD LZ4` over UDP (with TCP fallback).
-priv fn linux_stream_share_loop(
+@derive(Copy, Eq)
+priv enum LinuxChildExit {
+    Switched
+    Stopped
+    FallbackPrev
+    StartupFailed
+}
+
+/// Runs one `gpu-screen-recorder` / `ffmpeg` capture child until stopped or switched to a new source.
+priv fn run_linux_capture_child(
     fd: std.os.Fd,
     udp_opt: Option<std.os.Fd>,
     udp_target: std.sys.SocketAddr,
@@ -623,14 +651,26 @@ priv fn linux_stream_share_loop(
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
-    target: CaptureTarget,
+    mut cur_target: CaptureTarget,
+    switch_ch: std.sync.Channel<CaptureTarget>,
     disp: DisplayEnv,
+    mut seq: u64,
+    mut tcp_audio_seq: u64,
+    mut tile_enc: protocol.TileEncoder,
+    mut h264_dec: H264Decoder,
+    mut stream_buf: std.bytes.Bytes,
+    mut ctrl_tx: std.bytes.Bytes,
+    mut udp_dgram: std.bytes.Bytes,
+    mut audio_tx: std.bytes.Bytes,
+    mut yuv_scratch: Vec<u8>,
+    mut bgra_scratch: Vec<u8>,
+    mut au_scratch: std.bytes.Bytes,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> bool needs { Av, MemCpy, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    let cmd = build_h264_stream_command(quality, target_fps, target, disp.wayland, disp.x11)
+) -> LinuxChildExit needs { Av, MemCpy, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let cmd = build_h264_stream_command(quality, target_fps, cur_target, disp.wayland, disp.x11)
     let opts = std.sys.SpawnOptions {
         stdin: .Null
         stdout: .Capture
@@ -642,44 +682,43 @@ priv fn linux_stream_share_loop(
     let child_res = try std.sys.spawn_io(cmd, opts)
     let child = match move child_res {
         .Ok(c) => c
-        .Err(_) => return false
+        .Err(_) => return .StartupFailed
     }
     defer std.sys.IoChild.abort(move child)
 
-    let stream_buf = std.bytes.Bytes.with_capacity(524288)
+    stream_buf.clear()
     let stream_pos: u64 = 0
-    let ctrl_tx = std.bytes.Bytes.with_capacity(64)
-    let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
     let splitter = H264Splitter.new()
-    let h264_dec = H264Decoder.empty()
-    defer h264_dec.close()
-
-    let tile_enc = protocol.TileEncoder.new()
-    tile_enc.key_interval = normalize_target_fps(target_fps).to_u64() * 2
-    let yuv_scratch = Vec.with_capacity<u8>(1280 * 720 * 3 / 2)
-    let bgra_scratch = Vec.with_capacity<u8>(1280 * 720 * 4)
-    let au_scratch = std.bytes.Bytes.with_capacity(131072)
-
-    let seq: u64 = 0
-    let tcp_audio_seq: u64 = 0
-    let audio_tx = std.bytes.Bytes.with_capacity(1200)
+    tile_enc.reset()
     let idle_reads: u64 = 0
-    let is_portal = target is .Portal
+    let child_frames: u64 = 0
+    let is_portal = cur_target is .Portal
     let max_startup_idle: u64 = if is_portal { 1500 } else { 175 }
     let preview_synced = false
     let tile_synced = false
-    let force_tile_key = false
+    let force_tile_key = true
     let frame_hdr_total = protocol.HEADER_LEN + protocol.FRAME_META_LEN
 
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
-            return true
+            return .Stopped
+        }
+
+        // Check for live source switch (keeps room, viewers, audio, and TCP/UDP alive!).
+        let got_switch = false
+        while switch_ch.try_recv() is .Ok(next_target) {
+            cur_target = next_target
+            got_switch = true
+        }
+        if got_switch {
+            push_event(ev_sink, .SourceSwitched { label: describe_capture_target(cur_target) })
+            return .Switched
         }
 
         let poll_info = poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag)
         if poll_info.err_msg is .Some(err_msg) {
             push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
-            return true
+            return .Stopped
         }
         if poll_info.need_keyframe {
             force_tile_key = true
@@ -710,11 +749,17 @@ priv fn linux_stream_share_loop(
         match move got_res {
             .Ok(n) => {
                 if n == 0 {
-                    if is_portal && seq == 0 {
+                    if is_portal && child_frames == 0 {
+                        if seq > 0 {
+                            return .FallbackPrev
+                        }
                         push_event(ev_sink, .SessionEnded { message: "selecao de janela cancelada no portal", is_error: false })
-                        return true
+                        return .Stopped
                     }
-                    return seq > 0
+                    if seq > 0 && child_frames == 0 {
+                        return .FallbackPrev
+                    }
+                    return if seq > 0 { .Stopped } else { .StartupFailed }
                 }
                 idle_reads = 0
             }
@@ -722,23 +767,32 @@ priv fn linux_stream_share_loop(
                 if e.kind is .TimedOut || e.kind is .WouldBlock {
                     let exited = try child.try_wait()
                     if exited is .Ok(.Some(_)) {
-                        if is_portal && seq == 0 {
+                        if is_portal && child_frames == 0 {
+                            if seq > 0 {
+                                return .FallbackPrev
+                            }
                             push_event(ev_sink, .SessionEnded { message: "selecao de janela cancelada no portal", is_error: false })
-                            return true
+                            return .Stopped
                         }
-                        return seq > 0
+                        if seq > 0 && child_frames == 0 {
+                            return .FallbackPrev
+                        }
+                        return if seq > 0 { .Stopped } else { .StartupFailed }
                     }
                     idle_reads += 1
-                    if seq == 0 && idle_reads > max_startup_idle {
+                    if child_frames == 0 && idle_reads > max_startup_idle {
+                        if seq > 0 {
+                            return .FallbackPrev
+                        }
                         if is_portal {
                             push_event(ev_sink, .SessionEnded { message: "tempo limite aguardando escolha da janela", is_error: true })
-                            return true
+                            return .Stopped
                         }
-                        return false
+                        return .StartupFailed
                     }
                     continue
                 }
-                return seq > 0
+                return if seq > 0 { .Stopped } else { .StartupFailed }
             }
         }
 
@@ -786,9 +840,10 @@ priv fn linux_stream_share_loop(
                                     mut tile_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
                                 )
                                 force_tile_key = false
+                                child_frames += 1
                                 if !ok {
                                     push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-                                    return true
+                                    return .Stopped
                                 }
                             }
                         }
@@ -807,6 +862,7 @@ priv fn linux_stream_share_loop(
                     .Ready { is_key, consumed } => {
                         stream_pos += consumed
                         seq += 1
+                        child_frames += 1
                         let au_len = tx.len() - frame_hdr_total
                         let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
                         let sent_udp = false
@@ -833,7 +889,7 @@ priv fn linux_stream_share_loop(
 
                             if !write_all_nb(fd, tx, stop_flag) {
                                 push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-                                return true
+                                return .Stopped
                             }
                         }
 
@@ -881,6 +937,75 @@ priv fn linux_stream_share_loop(
         if stream_buf.len() - stream_pos > MAX_CAPTURE_BYTES {
             stream_buf.clear()
             stream_pos = 0
+        }
+    }
+}
+
+/// Linux streaming loop supporting BOTH `H.264 GPU` and `BLOOD LZ4` over UDP (with TCP fallback)
+/// plus seamless live source switching without closing the room!
+priv fn linux_stream_share_loop(
+    fd: std.os.Fd,
+    udp_opt: Option<std.os.Fd>,
+    udp_target: std.sys.SocketAddr,
+    udp_token: u64,
+    tcp_audio_ch: std.sync.Channel<Vec<u8>>,
+    mut reader: protocol.ConnReader,
+    mut tx: std.bytes.Bytes,
+    quality: u8,
+    target_fps: u8,
+    codec_mode: CodecMode,
+    mut cur_target: CaptureTarget,
+    switch_ch: std.sync.Channel<CaptureTarget>,
+    disp: DisplayEnv,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { Av, MemCpy, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let stream_buf = std.bytes.Bytes.with_capacity(524288)
+    let ctrl_tx = std.bytes.Bytes.with_capacity(64)
+    let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
+    let audio_tx = std.bytes.Bytes.with_capacity(1200)
+    let yuv_scratch = Vec.with_capacity<u8>(1280 * 720 * 3 / 2)
+    let bgra_scratch = Vec.with_capacity<u8>(1280 * 720 * 4)
+    let au_scratch = std.bytes.Bytes.with_capacity(131072)
+
+    let tile_enc = protocol.TileEncoder.new()
+    tile_enc.key_interval = normalize_target_fps(target_fps).to_u64() * 2
+    let h264_dec = H264Decoder.empty()
+    defer h264_dec.close()
+
+    let seq: u64 = 0
+    let tcp_audio_seq: u64 = 0
+    let prev_target = cur_target.clone()
+
+    loop {
+        let before = cur_target.clone()
+        let res = run_linux_capture_child(
+            fd, udp_opt, udp_target, udp_token, tcp_audio_ch,
+            mut reader, mut tx, quality, target_fps, codec_mode,
+            mut cur_target, switch_ch, disp,
+            mut seq, mut tcp_audio_seq, mut tile_enc, mut h264_dec,
+            mut stream_buf, mut ctrl_tx, mut udp_dgram, mut audio_tx,
+            mut yuv_scratch, mut bgra_scratch, mut au_scratch,
+            ev_sink, recycle_ch, preview_flag, stop_flag
+        )
+        match res {
+            .Switched => {
+                prev_target = before
+                continue
+            }
+            .FallbackPrev => {
+                if cur_target == prev_target {
+                    cur_target = .FullScreen
+                } else {
+                    cur_target = prev_target.clone()
+                }
+                push_event(ev_sink, .SourceSwitched { label: describe_capture_target(cur_target) })
+                continue
+            }
+            .Stopped => return true
+            .StartupFailed => return seq > 0
         }
     }
 }
@@ -966,7 +1091,8 @@ priv fn run_share_once(
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
-    target: CaptureTarget,
+    mut target: CaptureTarget,
+    switch_ch: std.sync.Channel<CaptureTarget>,
     disp: DisplayEnv,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
@@ -1054,7 +1180,7 @@ priv fn run_share_once(
     if std.os.target() is .Windows {
         streamed = win_tile_share_loop(
             fd, udp_fd_opt, udp_target, udp_token,
-            mut reader, mut tx, quality, target_fps, codec_mode, target,
+            mut reader, mut tx, quality, target_fps, codec_mode, mut target, switch_ch,
             ev_sink, recycle_ch, preview_flag, stop_flag
         )
     } else {
@@ -1073,7 +1199,7 @@ priv fn run_share_once(
             }
             streamed = linux_stream_share_loop(
                 fd, udp_fd_opt, udp_target, udp_token, tcp_audio_ch,
-                mut reader, mut tx, quality, target_fps, codec_mode, target, disp,
+                mut reader, mut tx, quality, target_fps, codec_mode, mut target, switch_ch, disp,
                 ev_sink, recycle_ch, preview_flag, stop_flag
             )
             audio_stop.with({ a => a.store(true, .Release) })
@@ -1100,6 +1226,10 @@ priv fn run_share_once(
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
             break
+        }
+        while switch_ch.try_recv() is .Ok(next_target) {
+            target = next_target
+            push_event(ev_sink, .SourceSwitched { label: describe_capture_target(target) })
         }
         let poll_info = poll_host_server_messages(fd, mut reader, mut tx, ev_sink, stop_flag)
         if poll_info.err_msg is .Some(_) {
@@ -1134,7 +1264,8 @@ priv fn run_share_session(
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
-    target: CaptureTarget,
+    mut target: CaptureTarget,
+    switch_ch: std.sync.Channel<CaptureTarget>,
     disp: DisplayEnv,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
@@ -1142,6 +1273,8 @@ priv fn run_share_session(
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
 ) needs { Av, MemCpy, WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    // Drain any stale switch requests from a previous session.
+    while switch_ch.try_recv() is .Ok(_) {}
     push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
 
     let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
@@ -1155,7 +1288,7 @@ priv fn run_share_session(
     loop {
         let res = run_share_once(
             addr, server_addr, password, reconnect_code,
-            quality, target_fps, codec_mode, target.clone(), disp.clone(),
+            quality, target_fps, codec_mode, mut target, switch_ch, disp.clone(),
             ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag
         )
         match move res {
@@ -1604,6 +1737,7 @@ priv fn run_watch_session(
 /// Main background worker loop receiving session start/stop commands from the UI thread.
 pub fn run_worker(
     cmd_ch: std.sync.Channel<WorkerCmd>,
+    switch_ch: std.sync.Channel<CaptureTarget>,
     move ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     move preview_flag: Shared<Atomic<bool>>,
@@ -1627,7 +1761,8 @@ pub fn run_worker(
             .Shutdown => break
             .StartShare { server_addr, password, quality, target_fps, codec_mode, target, disp } => {
                 stop_flag.with({ a => a.store(false, .Release) })
-                run_share_session(server_addr, password, quality, target_fps, codec_mode, target, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
+                let cur_t = target
+                run_share_session(server_addr, password, quality, target_fps, codec_mode, mut cur_t, switch_ch, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
             }
             .StartWatch { server_addr, code } => {
                 stop_flag.with({ a => a.store(false, .Release) })

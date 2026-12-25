@@ -60,6 +60,7 @@ pub struct AppState {
     pub host_preview: bool = false
     pub host_audio: bool = true
     pub viewer_muted: bool = false
+    pub source_picker_open: bool = false
 
     // Window picker state
     pub windows: Vec<WindowEntry> = []
@@ -149,11 +150,18 @@ pub struct Layout {
     pub primary_btn: Rect
     pub copy_btn: Rect
     pub copy_link_btn: Rect
+    pub switch_src_btn: Rect
     pub audio_btn: Rect
     pub preview_btn: Rect
     pub stop_btn: Rect
     pub fullscreen_btn: Rect
     pub video_area: Rect
+    pub picker_panel: Rect
+    pub picker_screen_btn: Rect
+    pub picker_portal_btn: Rect
+    pub picker_refresh_btn: Rect
+    pub picker_close_btn: Rect
+    pub picker_list_box: Rect
 }
 
 priv fn zero_rect() -> Rect {
@@ -232,6 +240,12 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
     } else {
         zero_rect()
     }
+    let switch_src_btn = if mode is .Sharing {
+        let sx = if platform_supports_audio_capture() { w - 414.0 } else { w - 312.0 }
+        Rect { x: sx, y: 14.0, w: 88.0, h: 30.0 }
+    } else {
+        zero_rect()
+    }
     let preview_btn = if mode is .Sharing {
         Rect { x: w - 216.0, y: 14.0, w: 106.0, h: 30.0 }
     } else {
@@ -257,13 +271,29 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
         h: if h > top_h + 26.0 { h - top_h - 24.0 } else { 1.0 }
     }
 
+    let pw_box: f32 = if w > 640.0 { 580.0 } else { w - 48.0 }
+    let ph_box: f32 = 324.0
+    let px_box = (w - pw_box) * 0.5
+    let py_box = top_h + (h - top_h - ph_box) * 0.5
+    let picker_panel = Rect { x: px_box, y: py_box, w: pw_box, h: ph_box }
+    let picker_screen_btn = Rect { x: px_box + 20.0, y: py_box + 56.0, w: 132.0, h: 32.0 }
+    let picker_portal_btn = if platform_supports_portal() {
+        Rect { x: px_box + 162.0, y: py_box + 56.0, w: 100.0, h: 32.0 }
+    } else {
+        zero_rect()
+    }
+    let picker_refresh_btn = Rect { x: px_box + pw_box - 178.0, y: py_box + 56.0, w: 84.0, h: 32.0 }
+    let picker_close_btn = Rect { x: px_box + pw_box - 86.0, y: py_box + 56.0, w: 66.0, h: 32.0 }
+    let picker_list_box = Rect { x: px_box + 20.0, y: py_box + 114.0, w: pw_box - 40.0, h: 6.0 * WIN_ROW_H }
+
     Layout {
         col_x, col_w, hero_y,
         tab_share, tab_watch, server_box, password_box, code_box, paste_btn,
         src_screen, src_window, src_portal, win_refresh, win_list_box,
         q_fast, q_bal, q_high, q_native,
         fps_30, fps_60, codec_lz4, codec_h264,
-        primary_btn, copy_btn, copy_link_btn, audio_btn, preview_btn, stop_btn, fullscreen_btn, video_area
+        primary_btn, copy_btn, copy_link_btn, switch_src_btn, audio_btn, preview_btn, stop_btn, fullscreen_btn, video_area,
+        picker_panel, picker_screen_btn, picker_portal_btn, picker_refresh_btn, picker_close_btn, picker_list_box
     }
 }
 
@@ -380,7 +410,7 @@ priv fn draw_command_input(
     }
 }
 
-priv fn draw_window_list(mut pw: PlatformWindow, r: Rect, s: AppState) needs { Sdl, WinUser, WinGdi } {
+priv fn draw_window_list_rows(mut pw: PlatformWindow, r: Rect, s: AppState, visible_rows: u64) needs { Sdl, WinUser, WinGdi } {
     pw.draw_panel(r, COL_BOX, COL_BORDER)
     if s.windows.is_empty() {
         let hint = if platform_supports_portal() {
@@ -393,7 +423,7 @@ priv fn draw_window_list(mut pw: PlatformWindow, r: Rect, s: AppState) needs { S
     }
     let total = s.windows.len()
     let start = s.win_scroll
-    for row in 0..WIN_LIST_VISIBLE {
+    for row in 0..visible_rows {
         let idx = start + row
         if idx >= total {
             break
@@ -413,7 +443,7 @@ priv fn draw_window_list(mut pw: PlatformWindow, r: Rect, s: AppState) needs { S
         } else if hover {
             pw.fill_rect(row_rect, COL_BOX_HOVER)
         }
-        if row + 1 < WIN_LIST_VISIBLE {
+        if row + 1 < visible_rows {
             pw.fill_rect(Rect { x: row_rect.x + 8.0, y: row_rect.y + WIN_ROW_H - 1.0, w: row_rect.w - 16.0, h: 1.0 }, COL_HAIRLINE)
         }
 
@@ -430,14 +460,18 @@ priv fn draw_window_list(mut pw: PlatformWindow, r: Rect, s: AppState) needs { S
         pw.draw_text(.MonoSm, row_rect.x + row_rect.w - dim_w - 12.0, row_rect.y + 7.0, dim, COL_MUTED)
     }
 
-    if total > WIN_LIST_VISIBLE {
+    if total > visible_rows {
         let track_h = r.h - 4.0
-        let thumb_h = (WIN_LIST_VISIBLE.to_f32() / total.to_f32()) * track_h
-        let max_scroll = (total - WIN_LIST_VISIBLE).to_f32()
+        let thumb_h = (visible_rows.to_f32() / total.to_f32()) * track_h
+        let max_scroll = (total - visible_rows).to_f32()
         let ratio = if max_scroll > 0.0 { s.win_scroll.to_f32() / max_scroll } else { 0.0 }
         let thumb_y = r.y + 2.0 + ratio * (track_h - thumb_h)
         pw.fill_rect(Rect { x: r.x + r.w - 4.0, y: thumb_y, w: 2.0, h: thumb_h }, COL_BLOOD_DIM)
     }
+}
+
+priv fn draw_window_list(mut pw: PlatformWindow, r: Rect, s: AppState) needs { Sdl, WinUser, WinGdi } {
+    draw_window_list_rows(mut pw, r, s, WIN_LIST_VISIBLE)
 }
 
 priv fn quality_detail(quality: u8, target_fps: u8, source_tab: SourceTab, codec: CodecMode) -> str {
@@ -708,25 +742,23 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
             pw.draw_text_centered(.MonoSm, lay.copy_link_btn, link_lbl, link_col)
 
             let viewers_lbl = if s.viewers == 1 { "1 assistindo" } else { "${s.viewers} assistindo" }
-            let tx = 602.0
-            pw.draw_text(.MonoSm, tx, 22.0, viewers_lbl, COL_TEXT)
-            let res_lbl = "${s.tex_w}x${s.tex_h}"
-            pw.draw_text(.MonoSm, tx + 104.0, 22.0, res_lbl, COL_MUTED)
-            let fps_lbl = format_fps(s.fps_tenths)
+            let tx = 600.0
             if w > 1060.0 {
-                pw.draw_text(.MonoSm, tx + 190.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+                pw.draw_text(.MonoSm, tx, 22.0, viewers_lbl, COL_TEXT)
             }
-
+            let res_lbl = "${s.tex_w}x${s.tex_h}"
+            let fps_lbl = format_fps(s.fps_tenths)
             if w > 1200.0 {
+                pw.draw_text(.MonoSm, tx + 102.0, 22.0, res_lbl, COL_MUTED)
+                pw.draw_text(.MonoSm, tx + 186.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+            }
+            if w > 1340.0 {
                 let max_fps: f32 = if s.target_fps == FPS_60 { 600.0 } else { 300.0 }
                 let ratio = s.fps_tenths.to_f32() / max_fps
-                draw_hatched_bar(mut pw, Rect { x: tx + 266.0, y: 23.0, w: 80.0, h: 10.0 }, ratio)
-            }
-            if w > 1300.0 {
-                let kb_lbl = "${s.last_payload_kb} kb"
-                pw.draw_text(.MonoSm, tx + 356.0, 22.0, kb_lbl, COL_DIM)
+                draw_hatched_bar(mut pw, Rect { x: tx + 258.0, y: 23.0, w: 72.0, h: 10.0 }, ratio)
             }
 
+            draw_action_button(mut pw, .MonoSm, lay.switch_src_btn, "FONTE", s.source_picker_open, s.mouse_x, s.mouse_y)
             if platform_supports_audio_capture() {
                 let som_lbl = if s.host_audio { "SOM: ON" } else { "SOM: OFF" }
                 draw_action_button(mut pw, .MonoSm, lay.audio_btn, som_lbl, false, s.mouse_x, s.mouse_y)
@@ -763,6 +795,25 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 114.0, stat_line, COL_BLOOD_BRIGHT)
                 let share_link = "${effective_web_base_url(s)}/watch/$big_code"
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 140.0, "web: $share_link", COL_MUTED)
+            }
+
+            // Live source switcher overlay (switches window/screen without dropping the room!)
+            if s.source_picker_open {
+                let p = lay.picker_panel
+                pw.draw_panel(p, COL_BAR, COL_BLOOD)
+                pw.draw_text(.MonoMdBold, p.x + 20.0, p.y + 18.0, "TROCAR FONTE AO VIVO", COL_TEXT_BRIGHT)
+                pw.draw_text(.MonoSm, p.x + 216.0, p.y + 21.0, "sem fechar a sala", COL_BLOOD_BRIGHT)
+
+                draw_action_button(mut pw, .MonoSm, lay.picker_screen_btn, "TELA INTEIRA", true, s.mouse_x, s.mouse_y)
+                if platform_supports_portal() {
+                    draw_action_button(mut pw, .MonoSm, lay.picker_portal_btn, "PORTAL", false, s.mouse_x, s.mouse_y)
+                }
+                draw_action_button(mut pw, .MonoSm, lay.picker_refresh_btn, "ATUALIZAR", false, s.mouse_x, s.mouse_y)
+                draw_action_button(mut pw, .MonoSm, lay.picker_close_btn, "FECHAR", false, s.mouse_x, s.mouse_y)
+
+                pw.draw_text(.MonoSm, p.x + 20.0, p.y + 96.0, "OU CLIQUE EM UMA JANELA PARA TROCAR IMEDIATAMENTE:", COL_MUTED)
+                draw_window_list_rows(mut pw, lay.picker_list_box, s, 6)
+                pw.draw_text(.MonoSm, p.x + 20.0, p.y + p.h - 24.0, "atual: ${s.active_source_label}  ·  Esc fecha", COL_DIM)
             }
         }
         .Watching => {

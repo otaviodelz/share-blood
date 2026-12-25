@@ -235,6 +235,7 @@ priv fn drain_worker_events(
                 state.active_code = code.clone()
                 state.udp_active = udp_active
                 state.viewers = 0
+                state.source_picker_open = false
                 state.status_is_error = false
                 state.status_msg = "compartilhando tela"
                 state.fps_window_start_ns = now_ns
@@ -243,6 +244,10 @@ priv fn drain_worker_events(
                 dirty = true
                 let mode_tag = if udp_active { "UDP" } else { "TCP" }
                 pw.set_title("ShareBlood - Compartilhando (${protocol.format_code(code)} · $mode_tag)")
+            }
+            .SourceSwitched { label } => {
+                state.active_source_label = label
+                dirty = true
             }
             .WatchJoined { code, viewers, udp_active } => {
                 state.mode = .Watching
@@ -285,6 +290,7 @@ priv fn drain_worker_events(
                 state.active_code = ""
                 state.viewers = 0
                 state.has_frame = false
+                state.source_picker_open = false
                 state.status_msg = message
                 state.status_is_error = is_error
                 dirty = true
@@ -321,6 +327,7 @@ priv fn handle_click(
     py: f32,
     now_ns: u64,
     cmd_sink: std.sync.Sink<WorkerCmd>,
+    switch_sink: std.sync.Sink<CaptureTarget>,
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     mute_flag: view Shared<Atomic<bool>>,
@@ -424,6 +431,49 @@ priv fn handle_click(
             }
         }
         .Sharing => {
+            if state.source_picker_open {
+                if rect_contains(lay.picker_close_btn, px, py) {
+                    state.source_picker_open = false
+                    return
+                }
+                if rect_contains(lay.picker_refresh_btn, px, py) {
+                    refresh_window_list(mut state, runtime_dir, hypr_sig)
+                    return
+                }
+                if rect_contains(lay.picker_screen_btn, px, py) {
+                    state.source_tab = .FullScreen
+                    state.active_source_label = "tela inteira"
+                    state.source_picker_open = false
+                    let _ = switch_sink.try_send(.FullScreen)
+                    return
+                }
+                if platform_supports_portal() && rect_contains(lay.picker_portal_btn, px, py) {
+                    state.source_tab = .Portal
+                    state.active_source_label = "portal"
+                    state.source_picker_open = false
+                    let _ = switch_sink.try_send(.Portal)
+                    return
+                }
+                if rect_contains(lay.picker_list_box, px, py) {
+                    let rel_y = py - lay.picker_list_box.y
+                    if rel_y >= 0.0 {
+                        let row = (rel_y / WIN_ROW_H).to_u64()
+                        let idx = state.win_scroll + row
+                        if idx < state.windows.len() {
+                            state.selected_win = idx
+                            let chosen = state.windows[idx].clone()
+                            state.source_tab = .Window
+                            state.active_source_label = chosen.short_name()
+                            state.source_picker_open = false
+                            let _ = switch_sink.try_send(.Window { entry: chosen })
+                        }
+                    }
+                    return
+                }
+                if !rect_contains(lay.picker_panel, px, py) && !rect_contains(lay.switch_src_btn, px, py) {
+                    state.source_picker_open = false
+                }
+            }
             if rect_contains(lay.copy_btn, px, py) {
                 let pretty = protocol.format_code(state.active_code)
                 if pw.clipboard_set(pretty) {
@@ -434,6 +484,11 @@ priv fn handle_click(
                 let url = "${effective_web_base_url(state)}/watch/$pretty"
                 if pw.clipboard_set(url) {
                     state.link_copied_until_ns = now_ns + 2_000_000_000
+                }
+            } else if rect_contains(lay.switch_src_btn, px, py) {
+                state.source_picker_open = !state.source_picker_open
+                if state.source_picker_open {
+                    refresh_window_list(mut state, runtime_dir, hypr_sig)
                 }
             } else if platform_supports_audio_capture() && rect_contains(lay.audio_btn, px, py) {
                 state.host_audio = !state.host_audio
@@ -469,6 +524,7 @@ priv fn run_ui_loop(
     runtime_dir: Option<str>,
     hypr_sig: Option<str>,
     cmd_sink: std.sync.Sink<WorkerCmd>,
+    switch_sink: std.sync.Sink<CaptureTarget>,
     ev_ch: std.sync.Channel<WorkerEvent>,
     recycle_sink: std.sync.Sink<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
@@ -535,9 +591,12 @@ priv fn run_ui_loop(
                     state.mouse_y = y
                 }
                 .MouseWheel { dy } => {
-                    if state.mode is .Idle && state.tab is .Share && state.source_tab is .Window {
+                    if (state.mode is .Idle && state.tab is .Share && state.source_tab is .Window)
+                        || (state.mode is .Sharing && state.source_picker_open)
+                    {
+                        let vis: u64 = if state.mode is .Sharing { 6 } else { WIN_LIST_VISIBLE }
                         let total = state.windows.len()
-                        let max_scroll: u64 = if total > WIN_LIST_VISIBLE { total - WIN_LIST_VISIBLE } else { 0 }
+                        let max_scroll: u64 = if total > vis { total - vis } else { 0 }
                         if dy < 0.0 && state.win_scroll < max_scroll {
                             state.win_scroll += 1
                         } else if dy > 0.0 && state.win_scroll > 0 {
@@ -548,7 +607,7 @@ priv fn run_ui_loop(
                 .MouseDownLeft { x, y } => {
                     state.mouse_x = x
                     state.mouse_y = y
-                    handle_click(mut pw, mut state, disp, runtime_dir, hypr_sig, x, y, now_ns, cmd_sink, preview_flag, audio_flag, mute_flag, stop_flag)
+                    handle_click(mut pw, mut state, disp, runtime_dir, hypr_sig, x, y, now_ns, cmd_sink, switch_sink, preview_flag, audio_flag, mute_flag, stop_flag)
                 }
                 .TextInput { text } => {
                     if state.mode is .Idle {
@@ -573,7 +632,9 @@ priv fn run_ui_loop(
                             }
                         }
                         .Escape => {
-                            if state.fullscreen {
+                            if state.source_picker_open {
+                                state.source_picker_open = false
+                            } else if state.fullscreen {
                                 state.fullscreen = false
                                 pw.set_fullscreen(false)
                             }
@@ -676,6 +737,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
     provide { std.tasks.PoolTasks } {
         let cmd_ch = std.sync.Channel.new<WorkerCmd>(8)
         let cmd_sink = cmd_ch.sink()
+        let switch_ch = std.sync.Channel.new<CaptureTarget>(4)
+        let switch_sink = switch_ch.sink()
         let ev_ch = std.sync.Channel.new<WorkerEvent>(8)
         let recycle_ch = std.sync.Channel.new<Vec<u8>>(3)
         let recycle_sink = recycle_ch.sink()
@@ -694,24 +757,27 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
                 let sf = stop_flag.share()
                 provide { std.Unsafe } {
                     provide { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, WinMf, WinCom } {
-                        run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move af, move mf, move sf)
+                        run_worker(cmd_ch, switch_ch, move ev_sink, recycle_ch, move pf, move af, move mf, move sf)
                     }
                 }
             }
 
             provide { Ft, Sdl, WinUser, WinGdi, WinKernel } {
-                exit_code = run_ui_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, ev_ch, recycle_sink, preview_flag, audio_flag, mute_flag, stop_flag)
+                exit_code = run_ui_loop(cli, disp, runtime_dir, hypr_sig, cmd_sink, switch_sink, ev_ch, recycle_sink, preview_flag, audio_flag, mute_flag, stop_flag)
             }
 
             stop_flag.with({ a => a.store(true, .Release) })
             let _ = cmd_sink.try_send(.Shutdown)
             std.sync.Sink.close(cmd_sink)
+            std.sync.Sink.close(switch_sink)
             std.tasks.Task.join_ok(move worker_task)
         }
 
         std.sync.Sink.release(move cmd_sink)
+        std.sync.Sink.release(move switch_sink)
         std.sync.Sink.release(move recycle_sink)
         std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move switch_ch)
         std.sync.Channel.release(move ev_ch)
         std.sync.Channel.release(move recycle_ch)
         Shared.release_atomic(move preview_flag)
