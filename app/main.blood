@@ -692,8 +692,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net
                 let af = audio_flag.share()
                 let mf = mute_flag.share()
                 let sf = stop_flag.share()
-                provide { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel } {
-                    run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move af, move mf, move sf)
+                provide { std.Unsafe } {
+                    provide { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, WinMf, WinCom } {
+                        run_worker(cmd_ch, move ev_sink, recycle_ch, move pf, move af, move mf, move sf)
+                    }
                 }
             }
 

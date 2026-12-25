@@ -8,6 +8,7 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: [
+            "@indirect",
             "SDL_*", "FT_*", "av_*", "avcodec_*",
             "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "ShowWindow", "UpdateWindow",
             "SetWindowTextW", "GetClientRect", "GetWindowRect", "SetWindowLongPtrW", "GetWindowLongPtrW",
@@ -27,7 +28,9 @@ Package {
             "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree", "lstrcpynW", "lstrlenW",
             "RtlMoveMemory",
             "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader",
-            "waveOutReset", "waveOutClose"
+            "waveOutReset", "waveOutClose",
+            "CoInitializeEx", "CoCreateInstance",
+            "MFStartup", "MFCreateMediaType", "MFCreateSample", "MFCreateMemoryBuffer"
         ]
         linux: Link {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
@@ -36,7 +39,7 @@ Package {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
         }
         windows: Link {
-            libs: ["user32", "gdi32", "kernel32", "winmm"]
+            libs: ["user32", "gdi32", "kernel32", "winmm", "ole32", "mfplat"]
         }
     } }
 }

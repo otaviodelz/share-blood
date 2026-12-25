@@ -388,6 +388,74 @@ pub fn nv12_to_bgra(width: u32, height: u32, nv12: [u8], mut bgra_out: Vec<u8>) 
     }
 }
 
+/// Converts BGRA32 (`width * height * 4` bytes, even dimensions) to NV12 (`Y` + interleaved `UV`)
+/// in a single 2x2 cache-friendly pass using BT.601 studio-range integer math (zero allocations on reuse).
+pub fn bgra_to_nv12(width: u32, height: u32, bgra: [u8], mut nv12_out: Vec<u8>) {
+    let wu = (width & 0xFFFFFFFE).to_u64()
+    let hu = (height & 0xFFFFFFFE).to_u64()
+    if wu == 0 || hu == 0 {
+        return
+    }
+    let src_stride = width.to_u64() * 4
+    if bgra.len() < src_stride * hu {
+        return
+    }
+    let y_len = wu * hu
+    let uv_len = wu * (hu / 2)
+    let out_len = y_len + uv_len
+    if nv12_out.len() != out_len {
+        nv12_out.clear()
+        nv12_out.resize_u8(out_len, 128)
+    }
+
+    let y: u64 = 0
+    while y < hu {
+        let row0_src = y * src_stride
+        let row1_src = (y + 1) * src_stride
+        let row0_y = y * wu
+        let row1_y = (y + 1) * wu
+        let row_uv = y_len + (y >> 1) * wu
+
+        let x: u64 = 0
+        while x < wu {
+            let p00 = row0_src + x * 4
+            let b00 = bgra[p00].to_i32()
+            let g00 = bgra[p00 + 1].to_i32()
+            let r00 = bgra[p00 + 2].to_i32()
+
+            let p01 = p00 + 4
+            let b01 = bgra[p01].to_i32()
+            let g01 = bgra[p01 + 1].to_i32()
+            let r01 = bgra[p01 + 2].to_i32()
+
+            let p10 = row1_src + x * 4
+            let b10 = bgra[p10].to_i32()
+            let g10 = bgra[p10 + 1].to_i32()
+            let r10 = bgra[p10 + 2].to_i32()
+
+            let p11 = p10 + 4
+            let b11 = bgra[p11].to_i32()
+            let g11 = bgra[p11 + 1].to_i32()
+            let r11 = bgra[p11 + 2].to_i32()
+
+            nv12_out[row0_y + x] = clamp_u8_i32(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16)
+            nv12_out[row0_y + x + 1] = clamp_u8_i32(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16)
+            nv12_out[row1_y + x] = clamp_u8_i32(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16)
+            nv12_out[row1_y + x + 1] = clamp_u8_i32(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16)
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2
+
+            nv12_out[row_uv + x] = clamp_u8_i32(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128)
+            nv12_out[row_uv + x + 1] = clamp_u8_i32(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128)
+
+            x += 2
+        }
+        y += 2
+    }
+}
+
 /// Converts planar YUV420P (`Y`, `U`, `V`) to BGRA32 (BT.601 integer math).
 pub fn yuv420_to_bgra(width: u32, height: u32, yuv: [u8], mut bgra_out: Vec<u8>) {
     let wu = width.to_u64()

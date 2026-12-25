@@ -298,3 +298,23 @@ test "IMA-ADPCM stereo audio codec compresses 20ms PCM 4:1 and reconstructs wave
     let parsed = parse_udp_datagram(dgram.view_of())
     assert parsed is .Audio { meta: UdpAudioMeta { codec: CODEC_AUDIO_ADPCM, token: 42, seq: 7, sample_rate: 48000, channels: 2 }, .. }
 }
+
+test "bgra_to_nv12 and nv12_to_bgra round-trip preserves primary colors" {
+    // 4x4 pure red image in BGRA (B=0, G=0, R=255, A=255)
+    let bgra = Vec.with_capacity<u8>(4 * 4 * 4)
+    for _ in 0..16 {
+        bgra.push(0)
+        bgra.push(0)
+        bgra.push(255)
+        bgra.push(255)
+    }
+    let nv12 = Vec.new<u8>()
+    bgra_to_nv12(4, 4, bgra, mut nv12)
+    assert(nv12.len() == 4 * 4 * 3 / 2)
+
+    let back = Vec.new<u8>()
+    nv12_to_bgra(4, 4, nv12, mut back)
+    assert(back.len() == 4 * 4 * 4)
+    // Red stays strongly red (B low, G low, R high)
+    assert(back[0] < 40 && back[1] < 40 && back[2] > 200 && back[3] == 255)
+}

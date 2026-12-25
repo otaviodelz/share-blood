@@ -231,3 +231,61 @@ test "Windows UTF-16 encoding/decoding preserves Portuguese accents and ASCII" {
     let cr = win_colorref(Rgba { r: 0xda, g: 0x38, b: 0x4a })
     assert cr == 0x004a38da
 }
+
+test "Windows Media Foundation H.264 encode and decode round-trip (runs natively on Windows)" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { WinMf, WinCom, WinKernel } {
+            let enc_opt = WinH264Encoder.open(128, 128, 30, 1_500_000)
+            assert(enc_opt.is_some())
+            let .Some(enc) = move enc_opt else { return }
+            defer enc.close()
+
+            let dec_opt = WinH264Decoder.open()
+            assert(dec_opt.is_some())
+            let .Some(dec) = move dec_opt else { return }
+            defer dec.close()
+
+            // Solid crimson 128x128 BGRA frame (B=40, G=30, R=220, A=255)
+            let bgra = Vec.with_capacity<u8>(128 * 128 * 4)
+            for _ in 0u64..(128 * 128) {
+                bgra.push(40)
+                bgra.push(30)
+                bgra.push(220)
+                bgra.push(255)
+            }
+
+            let au = std.bytes.Bytes.with_capacity(65536)
+            let nv12_out = Vec.new<u8>()
+            let encoded_any = false
+            let decoded_ok = false
+            let dec_w: u32 = 0
+            let dec_h: u32 = 0
+
+            for f in 0..8 {
+                au.clear()
+                let is_key_opt = enc.encode_bgra_into(bgra, f == 0, mut au)
+                if is_key_opt.is_some() && !au.is_empty() {
+                    encoded_any = true
+                    if dec.decode(au.view_of(), mut nv12_out) is .Some((dw, dh, fmt)) {
+                        assert(fmt is .Nv12)
+                        dec_w = dw
+                        dec_h = dh
+                        decoded_ok = true
+                    }
+                }
+            }
+            assert(encoded_any)
+            assert(decoded_ok)
+            assert(dec_w == 128 && dec_h == 128)
+
+            let back_bgra = Vec.new<u8>()
+            protocol.nv12_to_bgra(dec_w, dec_h, nv12_out, mut back_bgra)
+            assert(back_bgra.len() == 128 * 128 * 4)
+            // Center pixel must remain clearly crimson (R >> B and R >> G)
+            let mid: u64 = (64 * 128 + 64) * 4
+            assert(back_bgra[mid + 2] > 160 && back_bgra[mid] < 90 && back_bgra[mid + 1] < 90)
+            }
+        }
+    }
+}

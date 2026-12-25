@@ -1,0 +1,848 @@
+namespace app
+
+// 100% Pure-Blood Windows Media Foundation H.264 Encoder & Decoder (mfplat.dll + ole32.dll).
+// Zero FFmpeg, zero third-party DLLs, zero C files — calls built-in Windows COM MFTs directly
+// via Blood `@indirect` vtable dispatch!
+
+priv const COINIT_MULTITHREADED: u32 = 0x0
+priv const CLSCTX_INPROC_SERVER: u32 = 0x1
+priv const MF_VERSION: u32 = 0x00020070 // MF_SDK_VERSION(2) << 16 | MF_API_VERSION(0x70)
+priv const MFSTARTUP_LITE: u32 = 0x1
+
+priv const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2
+priv const E_AVENC_H264_MAIN_PROFILE: u32 = 77
+priv const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x10000000
+priv const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x10000002
+priv const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x10000003
+priv const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0x00000000
+
+priv const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x00000100
+priv const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x00000200
+
+// Standard Media Foundation HRESULTs (signed i32 representation of 0xC00D....)
+priv const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -1072861856 // 0xC00D6D72
+priv const MF_E_TRANSFORM_STREAM_CHANGE: i32 = -1072861873   // 0xC00D6D61
+priv const MF_E_NO_MORE_TYPES: i32 = -1072875852             // 0xC00D36B9
+
+priv const VT_BOOL: u16 = 11
+priv const VT_UI4: u16 = 19
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct WinGuid {
+    pub d1: u32
+    pub d2: u16
+    pub d3: u16
+    pub d4: [u8; 8]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MfOutputStreamInfo {
+    pub dw_flags: u32
+    pub cb_size: u32
+    pub cb_alignment: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MfOutputDataBuffer {
+    pub dw_stream_id: u32
+    pub pad0: u32
+    pub p_sample: u64
+    pub dw_status: u32
+    pub pad1: u32
+    pub p_events: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinVariant {
+    pub vt: u16
+    pub r1: u16
+    pub r2: u16
+    pub r3: u16
+    pub val: u64
+    pub pad: u64
+}
+
+// ---------------------------------------------------------------------------
+// Official Microsoft Media Foundation & CodecAPI GUIDs
+// ---------------------------------------------------------------------------
+
+priv fn guid_iid_imftransform() -> WinGuid {
+    WinGuid { d1: 0xBF94C121, d2: 0x5B05, d3: 0x4E6F, d4: [0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D] }
+}
+
+priv fn guid_iid_icodecapi() -> WinGuid {
+    WinGuid { d1: 0x901DB4C7, d2: 0x31CE, d3: 0x41A2, d4: [0x85, 0xDC, 0x8F, 0xA0, 0xBF, 0x41, 0xB8, 0xDA] }
+}
+
+priv fn guid_clsid_h264_decoder() -> WinGuid {
+    WinGuid { d1: 0x62CE7E72, d2: 0x4C71, d3: 0x4D20, d4: [0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D] }
+}
+
+priv fn guid_clsid_h264_encoder() -> WinGuid {
+    WinGuid { d1: 0x6CA50344, d2: 0x051A, d3: 0x4DED, d4: [0x97, 0x79, 0xA4, 0x33, 0x05, 0x16, 0x5E, 0x35] }
+}
+
+priv fn guid_mt_major_type() -> WinGuid {
+    WinGuid { d1: 0x48EBA18E, d2: 0xF8C9, d3: 0x4687, d4: [0xBF, 0x11, 0x0A, 0x74, 0xC9, 0xF9, 0x6A, 0x8F] }
+}
+
+priv fn guid_mt_subtype() -> WinGuid {
+    WinGuid { d1: 0xF7E34C9A, d2: 0x42E8, d3: 0x4714, d4: [0xB7, 0x4B, 0xCB, 0x29, 0xD7, 0x2C, 0x35, 0xE5] }
+}
+
+priv fn guid_mt_avg_bitrate() -> WinGuid {
+    WinGuid { d1: 0x20332624, d2: 0xFB0D, d3: 0x4D9E, d4: [0xBD, 0x0D, 0xCB, 0xF6, 0x78, 0x6C, 0x10, 0x2E] }
+}
+
+priv fn guid_mt_interlace_mode() -> WinGuid {
+    WinGuid { d1: 0xE2724BB8, d2: 0xE676, d3: 0x4806, d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xB4, 0x4C, 0xCD] }
+}
+
+priv fn guid_mt_frame_size() -> WinGuid {
+    WinGuid { d1: 0x1652C33D, d2: 0xD6B2, d3: 0x4012, d4: [0xB8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xA3, 0x7D] }
+}
+
+priv fn guid_mt_frame_rate() -> WinGuid {
+    WinGuid { d1: 0xC459A2E8, d2: 0x3D2C, d3: 0x4E44, d4: [0xB1, 0x32, 0xFE, 0xE5, 0x15, 0x6C, 0x7B, 0xB0] }
+}
+
+priv fn guid_mt_pixel_aspect_ratio() -> WinGuid {
+    WinGuid { d1: 0xC6376A1E, d2: 0x8D0A, d3: 0x4027, d4: [0xBE, 0x45, 0x6D, 0x9A, 0x0A, 0xD3, 0x9B, 0xB6] }
+}
+
+priv fn guid_mt_mpeg2_profile() -> WinGuid {
+    WinGuid { d1: 0xAD76A80B, d2: 0x2D5C, d3: 0x4E0B, d4: [0xB3, 0x75, 0x64, 0xE5, 0x20, 0x13, 0x70, 0x36] }
+}
+
+priv fn guid_mt_default_stride() -> WinGuid {
+    WinGuid { d1: 0x644B4E48, d2: 0x1E02, d3: 0x4516, d4: [0xB0, 0xEB, 0xC0, 0x1C, 0xA9, 0xD4, 0x9A, 0xC6] }
+}
+
+priv fn guid_media_type_video() -> WinGuid {
+    WinGuid { d1: 0x73646976, d2: 0x0000, d3: 0x0010, d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] }
+}
+
+priv fn guid_video_format_h264() -> WinGuid {
+    WinGuid { d1: 0x34363248, d2: 0x0000, d3: 0x0010, d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] }
+}
+
+priv fn guid_video_format_nv12() -> WinGuid {
+    WinGuid { d1: 0x3231564E, d2: 0x0000, d3: 0x0010, d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] }
+}
+
+priv fn guid_sample_ext_clean_point() -> WinGuid {
+    WinGuid { d1: 0x9CDF01D8, d2: 0xA0F0, d3: 0x43BA, d4: [0xB0, 0x77, 0xEA, 0xA0, 0x6C, 0xBD, 0x72, 0x8A] }
+}
+
+priv fn guid_low_latency() -> WinGuid {
+    WinGuid { d1: 0x9C27891A, d2: 0xED7A, d3: 0x40E1, d4: [0x88, 0xE8, 0xB2, 0x27, 0x27, 0xA0, 0x24, 0xEE] }
+}
+
+priv fn guid_codecapi_gop_size() -> WinGuid {
+    WinGuid { d1: 0x95F31B26, d2: 0x95A4, d3: 0x41AA, d4: [0x93, 0x03, 0x24, 0x6A, 0x7F, 0xC6, 0xEE, 0xF1] }
+}
+
+priv fn guid_codecapi_force_keyframe() -> WinGuid {
+    WinGuid { d1: 0x398C1B98, d2: 0x8353, d3: 0x475A, d4: [0x9E, 0xF2, 0x8F, 0x26, 0x5D, 0x26, 0x03, 0x45] }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Media Foundation & COM FFI Services (mfplat.dll + ole32.dll + @indirect)
+// ---------------------------------------------------------------------------
+
+@target(os: "windows")
+pub shareable extern service WinMf {
+    fn co_initialize_ex(reserved: u64, coinit: u32) -> i32 = "CoInitializeEx"
+    fn co_create_instance(rclsid: WinGuid, outer: u64, cls_ctx: u32, riid: WinGuid, mut ppv: u64) -> i32 = "CoCreateInstance"
+    fn mf_startup(version: u32, flags: u32) -> i32 = "MFStartup"
+    fn mf_create_media_type(mut pp_type: u64) -> i32 = "MFCreateMediaType"
+    fn mf_create_sample(mut pp_sample: u64) -> i32 = "MFCreateSample"
+    fn mf_create_memory_buffer(max_len: u32, mut pp_buf: u64) -> i32 = "MFCreateMemoryBuffer"
+    fn copy_from_raw(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) = "RtlMoveMemory"
+}
+
+@target(os: "windows")
+pub shareable extern service WinCom {
+    // IUnknown
+    @indirect fn query_interface(fp: u64, obj: u64, riid: WinGuid, mut ppv: u64) -> i32
+    @indirect fn release(fp: u64, obj: u64) -> u32
+
+    // IMFAttributes (also base of IMFMediaType & IMFSample)
+    @indirect fn attr_get_u32(fp: u64, obj: u64, key: WinGuid, mut val: u32) -> i32
+    @indirect fn attr_get_u64(fp: u64, obj: u64, key: WinGuid, mut val: u64) -> i32
+    @indirect fn attr_get_guid(fp: u64, obj: u64, key: WinGuid, mut val: WinGuid) -> i32
+    @indirect fn attr_set_u32(fp: u64, obj: u64, key: WinGuid, val: u32) -> i32
+    @indirect fn attr_set_u64(fp: u64, obj: u64, key: WinGuid, val: u64) -> i32
+    @indirect fn attr_set_guid(fp: u64, obj: u64, key: WinGuid, val: WinGuid) -> i32
+
+    // IMFSample
+    @indirect fn sample_set_i64(fp: u64, obj: u64, v: i64) -> i32
+    @indirect fn sample_convert_contig(fp: u64, obj: u64, mut pp_buf: u64) -> i32
+    @indirect fn sample_add_buffer(fp: u64, obj: u64, p_buf: u64) -> i32
+
+    // IMFMediaBuffer
+    @indirect fn buf_lock(fp: u64, obj: u64, mut ppb: u64, mut pcb_max: u32, mut pcb_cur: u32) -> i32
+    @indirect fn buf_unlock(fp: u64, obj: u64) -> i32
+    @indirect fn buf_set_len(fp: u64, obj: u64, len: u32) -> i32
+
+    // IMFTransform
+    @indirect fn mft_get_out_info(fp: u64, obj: u64, stream_id: u32, mut info: MfOutputStreamInfo) -> i32
+    @indirect fn mft_get_attrs(fp: u64, obj: u64, mut pp_attrs: u64) -> i32
+    @indirect fn mft_get_out_avail_type(fp: u64, obj: u64, stream_id: u32, type_idx: u32, mut pp_type: u64) -> i32
+    @indirect fn mft_set_type(fp: u64, obj: u64, stream_id: u32, p_type: u64, flags: u32) -> i32
+    @indirect fn mft_get_cur_type(fp: u64, obj: u64, stream_id: u32, mut pp_type: u64) -> i32
+    @indirect fn mft_process_msg(fp: u64, obj: u64, msg: u32, param: u64) -> i32
+    @indirect fn mft_process_input(fp: u64, obj: u64, stream_id: u32, p_sample: u64, flags: u32) -> i32
+    @indirect fn mft_process_output(fp: u64, obj: u64, flags: u32, count: u32, mut out_buf: MfOutputDataBuffer, mut status: u32) -> i32
+
+    // ICodecAPI
+    @indirect fn codec_set_value(fp: u64, obj: u64, api: WinGuid, val: WinVariant) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// COM VTable Helpers (pure Blood using RtlMoveMemory — zero raw pointer casts!)
+// ---------------------------------------------------------------------------
+
+priv fn com_read_u64(addr: u64) -> u64 needs { WinMf } {
+    if addr == 0 {
+        return 0
+    }
+    let tmp: [u8; 8] = [0; 8]
+    WinMf.copy_from_raw(mut tmp, addr, std.ffi.CSize.from_u64(8))
+    tmp[0].to_u64()
+        | (tmp[1].to_u64() << 8)
+        | (tmp[2].to_u64() << 16)
+        | (tmp[3].to_u64() << 24)
+        | (tmp[4].to_u64() << 32)
+        | (tmp[5].to_u64() << 40)
+        | (tmp[6].to_u64() << 48)
+        | (tmp[7].to_u64() << 56)
+}
+
+priv fn com_vtable_fn(obj: u64, slot: u64) -> u64 needs { WinMf } {
+    let vtbl = com_read_u64(obj)
+    if vtbl == 0 {
+        return 0
+    }
+    com_read_u64(vtbl + slot * 8)
+}
+
+priv fn com_release(obj: u64) needs { WinMf, WinCom } {
+    if obj != 0 {
+        let fp = com_vtable_fn(obj, 2)
+        if fp != 0 {
+            let _ = WinCom.release(fp, obj)
+        }
+    }
+}
+
+priv fn com_pack_u64(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+priv fn mf_ensure_init() -> bool needs { WinMf } {
+    // COINIT_MULTITHREADED may return RPC_E_CHANGED_MODE (0x80010106) if already initialized as STA — safe to ignore.
+    let _ = WinMf.co_initialize_ex(0, COINIT_MULTITHREADED)
+    WinMf.mf_startup(MF_VERSION, MFSTARTUP_LITE) >= 0
+}
+
+priv fn mf_create_sample_with_bytes(data: [u8], pts_hns: i64, dur_hns: i64) -> u64 needs { WinMf, WinCom, WinKernel } {
+    let sample: u64 = 0
+    if WinMf.mf_create_sample(mut sample) < 0 || sample == 0 {
+        return 0
+    }
+    let buf: u64 = 0
+    let len32 = data.len().to_u32()
+    if WinMf.mf_create_memory_buffer(len32, mut buf) < 0 || buf == 0 {
+        com_release(sample)
+        return 0
+    }
+    let raw_ptr: u64 = 0
+    let max_l: u32 = 0
+    let cur_l: u32 = 0
+    if WinCom.buf_lock(com_vtable_fn(buf, 3), buf, mut raw_ptr, mut max_l, mut cur_l) < 0 || raw_ptr == 0 {
+        com_release(buf)
+        com_release(sample)
+        return 0
+    }
+    if !data.is_empty() {
+        WinKernel.copy_mem_to_raw(raw_ptr, data, std.ffi.CSize.from_u64(data.len()))
+    }
+    let _ = WinCom.buf_unlock(com_vtable_fn(buf, 4), buf)
+    let _ = WinCom.buf_set_len(com_vtable_fn(buf, 6), buf, len32)
+    let _ = WinCom.sample_add_buffer(com_vtable_fn(sample, 42), sample, buf)
+    com_release(buf)
+    if pts_hns >= 0 {
+        let _ = WinCom.sample_set_i64(com_vtable_fn(sample, 36), sample, pts_hns)
+    }
+    if dur_hns > 0 {
+        let _ = WinCom.sample_set_i64(com_vtable_fn(sample, 38), sample, dur_hns)
+    }
+    sample
+}
+
+priv fn mf_alloc_empty_sample(cap_bytes: u32) -> u64 needs { WinMf, WinCom } {
+    let sample: u64 = 0
+    if WinMf.mf_create_sample(mut sample) < 0 || sample == 0 {
+        return 0
+    }
+    let buf: u64 = 0
+    let sz: u32 = if cap_bytes < 65536 { 65536 } else { cap_bytes }
+    if WinMf.mf_create_memory_buffer(sz, mut buf) < 0 || buf == 0 {
+        com_release(sample)
+        return 0
+    }
+    let _ = WinCom.sample_add_buffer(com_vtable_fn(sample, 42), sample, buf)
+    com_release(buf)
+    sample
+}
+
+// ---------------------------------------------------------------------------
+// Windows Media Foundation H.264 Decoder (`CLSID_CMSH264DecoderMFT`)
+// ---------------------------------------------------------------------------
+
+pub struct WinH264Decoder {
+    mft: u64
+    width: u32
+    height: u32
+    stride: u32
+    out_buf_size: u32
+    provides_samples: bool
+    pts_hns: i64
+    raw_scratch: Vec<u8>
+}
+
+pub fn WinH264Decoder.empty() -> WinH264Decoder {
+    WinH264Decoder {
+        mft: 0
+        width: 0
+        height: 0
+        stride: 0
+        out_buf_size: 0
+        provides_samples: false
+        pts_hns: 0
+        raw_scratch: []
+    }
+}
+
+pub fn WinH264Decoder.is_open(dec: WinH264Decoder) -> bool {
+    dec.mft != 0
+}
+
+priv fn win_dec_configure_nv12_output(mut dec: WinH264Decoder) -> bool needs { WinMf, WinCom } {
+    let nv12_guid = guid_video_format_nv12()
+    let sub_key = guid_mt_subtype()
+    let chosen: u64 = 0
+    for idx in 0u32..32u32 {
+        let mt: u64 = 0
+        let hr = WinCom.mft_get_out_avail_type(com_vtable_fn(dec.mft, 14), dec.mft, 0, idx, mut mt)
+        if hr < 0 || mt == 0 {
+            break
+        }
+        let got_sub = WinGuid { d1: 0, d2: 0, d3: 0, d4: [0; 8] }
+        let ghr = WinCom.attr_get_guid(com_vtable_fn(mt, 10), mt, sub_key, mut got_sub)
+        if ghr >= 0 && got_sub == nv12_guid {
+            chosen = mt
+            break
+        }
+        com_release(mt)
+    }
+    if chosen == 0 {
+        return false
+    }
+
+    let shr = WinCom.mft_set_type(com_vtable_fn(dec.mft, 16), dec.mft, 0, chosen, 0)
+    com_release(chosen)
+    if shr < 0 {
+        return false
+    }
+
+    // Read actual decoded frame dimensions and default stride from current output media type.
+    let cur_mt: u64 = 0
+    if WinCom.mft_get_cur_type(com_vtable_fn(dec.mft, 18), dec.mft, 0, mut cur_mt) >= 0 && cur_mt != 0 {
+        let fsize: u64 = 0
+        if WinCom.attr_get_u64(com_vtable_fn(cur_mt, 8), cur_mt, guid_mt_frame_size(), mut fsize) >= 0 {
+            let w = (fsize >> 32).to_u32()
+            let h = (fsize & 0xFFFFFFFF).to_u32()
+            if w > 0 && h > 0 {
+                dec.width = w
+                dec.height = h
+            }
+        }
+        let st_u32: u32 = 0
+        if WinCom.attr_get_u32(com_vtable_fn(cur_mt, 7), cur_mt, guid_mt_default_stride(), mut st_u32) >= 0 && st_u32 > 0 {
+            dec.stride = st_u32
+        } else {
+            dec.stride = dec.width
+        }
+        com_release(cur_mt)
+    }
+
+    let osi = MfOutputStreamInfo { dw_flags: 0, cb_size: 0, cb_alignment: 0 }
+    if WinCom.mft_get_out_info(com_vtable_fn(dec.mft, 7), dec.mft, 0, mut osi) >= 0 {
+        dec.provides_samples = (osi.dw_flags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0
+        dec.out_buf_size = osi.cb_size
+    }
+    true
+}
+
+pub fn WinH264Decoder.open() -> Option<WinH264Decoder> needs { WinMf, WinCom } {
+    if !mf_ensure_init() {
+        return .None
+    }
+    let mft: u64 = 0
+    let hr = WinMf.co_create_instance(
+        guid_clsid_h264_decoder(),
+        0,
+        CLSCTX_INPROC_SERVER,
+        guid_iid_imftransform(),
+        mut mft
+    )
+    if hr < 0 || mft == 0 {
+        return .None
+    }
+
+    // Enable low-latency decoding (0-frame reorder buffer for real-time screen sharing!).
+    let attrs: u64 = 0
+    if WinCom.mft_get_attrs(com_vtable_fn(mft, 8), mft, mut attrs) >= 0 && attrs != 0 {
+        let _ = WinCom.attr_set_u32(com_vtable_fn(attrs, 21), attrs, guid_low_latency(), 1)
+        com_release(attrs)
+    }
+
+    // Configure H.264 Annex-B input media type.
+    let in_mt: u64 = 0
+    if WinMf.mf_create_media_type(mut in_mt) < 0 || in_mt == 0 {
+        com_release(mft)
+        return .None
+    }
+    let _ = WinCom.attr_set_guid(com_vtable_fn(in_mt, 24), in_mt, guid_mt_major_type(), guid_media_type_video())
+    let _ = WinCom.attr_set_guid(com_vtable_fn(in_mt, 24), in_mt, guid_mt_subtype(), guid_video_format_h264())
+    let _ = WinCom.attr_set_u32(com_vtable_fn(in_mt, 21), in_mt, guid_mt_interlace_mode(), MF_VIDEO_INTERLACE_PROGRESSIVE)
+    let ihr = WinCom.mft_set_type(com_vtable_fn(mft, 15), mft, 0, in_mt, 0)
+    com_release(in_mt)
+    if ihr < 0 {
+        com_release(mft)
+        return .None
+    }
+
+    let dec = WinH264Decoder {
+        mft
+        width: 0
+        height: 0
+        stride: 0
+        out_buf_size: 1920 * 1088 * 3 / 2
+        provides_samples: false
+        pts_hns: 0
+        raw_scratch: Vec.with_capacity<u8>(1920 * 1088 * 3 / 2)
+    }
+
+    if !win_dec_configure_nv12_output(mut dec) {
+        dec.close()
+        return .None
+    }
+
+    let _ = WinCom.mft_process_msg(com_vtable_fn(dec.mft, 23), dec.mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+    let _ = WinCom.mft_process_msg(com_vtable_fn(dec.mft, 23), dec.mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+    .Some(dec)
+}
+
+pub fn WinH264Decoder.close(mut dec: WinH264Decoder) needs { WinMf, WinCom } {
+    if dec.mft != 0 {
+        let _ = WinCom.mft_process_msg(com_vtable_fn(dec.mft, 23), dec.mft, MFT_MESSAGE_COMMAND_FLUSH, 0)
+        com_release(dec.mft)
+        dec.mft = 0
+    }
+}
+
+priv fn pack_nv12_strided(
+    src: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    mut out: Vec<u8>
+) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let st = if stride >= width { stride.to_u64() } else { w }
+    let uv_h = h / 2
+    if w == 0 || h == 0 || src.len() < st * (h + uv_h) {
+        return false
+    }
+    let out_len = w * h + w * uv_h
+    if out.len() != out_len {
+        out.clear()
+        out.resize_u8(out_len, 128)
+    }
+    if st == w {
+        out.copy_from_slice(0, src, 0, out_len)
+        return true
+    }
+    // Y plane
+    for r in 0..h {
+        out.copy_from_slice(r * w, src, r * st, w)
+    }
+    // Interleaved UV plane (immediately after aligned Y height; CMSH264DecoderMFT uses h * st)
+    let src_uv_base = h * st
+    let dst_uv_base = h * w
+    for r in 0..uv_h {
+        out.copy_from_slice(dst_uv_base + r * w, src, src_uv_base + r * st, w)
+    }
+    true
+}
+
+/// Decodes one Annex-B H.264 access unit into tight-packed NV12 pixels in `out_buf`.
+pub fn WinH264Decoder.decode(
+    mut dec: WinH264Decoder,
+    au: [u8],
+    mut out_buf: Vec<u8>
+) -> Option<(u32, u32, FrameFormat)> needs { WinMf, WinCom, WinKernel } {
+    if dec.mft == 0 || au.is_empty() {
+        return .None
+    }
+    let in_sample = mf_create_sample_with_bytes(au, dec.pts_hns, 166667)
+    if in_sample == 0 {
+        return .None
+    }
+    dec.pts_hns += 166667
+    let ihr = WinCom.mft_process_input(com_vtable_fn(dec.mft, 24), dec.mft, 0, in_sample, 0)
+    com_release(in_sample)
+    if ihr < 0 {
+        // If decoder buffer was full, drain below anyway before giving up.
+        ()
+    }
+
+    let got_frame = false
+    for _ in 0..8 {
+        let alloc_sample: u64 = if dec.provides_samples {
+            0
+        } else {
+            let need = if dec.out_buf_size > 0 { dec.out_buf_size } else { 1920 * 1088 * 3 / 2 }
+            mf_alloc_empty_sample(need)
+        }
+        let odb = MfOutputDataBuffer {
+            dw_stream_id: 0
+            pad0: 0
+            p_sample: alloc_sample
+            dw_status: 0
+            pad1: 0
+            p_events: 0
+        }
+        let status: u32 = 0
+        let ohr = WinCom.mft_process_output(com_vtable_fn(dec.mft, 25), dec.mft, 0, 1, mut odb, mut status)
+        if odb.p_events != 0 {
+            com_release(odb.p_events)
+        }
+        if ohr == MF_E_TRANSFORM_STREAM_CHANGE {
+            if alloc_sample != 0 { com_release(alloc_sample) }
+            if !win_dec_configure_nv12_output(mut dec) {
+                return .None
+            }
+            continue
+        }
+        if ohr == MF_E_TRANSFORM_NEED_MORE_INPUT || ohr < 0 {
+            if alloc_sample != 0 { com_release(alloc_sample) }
+            break
+        }
+        let out_sample = odb.p_sample
+        if out_sample != 0 {
+            let contig: u64 = 0
+            if WinCom.sample_convert_contig(com_vtable_fn(out_sample, 41), out_sample, mut contig) >= 0 && contig != 0 {
+                let raw_ptr: u64 = 0
+                let max_l: u32 = 0
+                let cur_l: u32 = 0
+                if WinCom.buf_lock(com_vtable_fn(contig, 3), contig, mut raw_ptr, mut max_l, mut cur_l) >= 0 && raw_ptr != 0 && cur_l > 0 {
+                    let cl = cur_l.to_u64()
+                    if dec.raw_scratch.len() != cl {
+                        dec.raw_scratch.clear()
+                        dec.raw_scratch.resize_u8(cl, 0)
+                    }
+                    WinMf.copy_from_raw(mut dec.raw_scratch, raw_ptr, std.ffi.CSize.from_u64(cl))
+                    let _ = WinCom.buf_unlock(com_vtable_fn(contig, 4), contig)
+                    if dec.width > 0 && dec.height > 0 {
+                        if pack_nv12_strided(dec.raw_scratch, dec.width, dec.height, dec.stride, mut out_buf) {
+                            got_frame = true
+                        }
+                    }
+                } else {
+                    let _ = WinCom.buf_unlock(com_vtable_fn(contig, 4), contig)
+                }
+                com_release(contig)
+            }
+            com_release(out_sample)
+        }
+    }
+
+    if got_frame && dec.width > 0 && dec.height > 0 {
+        .Some((dec.width, dec.height, .Nv12))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Media Foundation H.264 Encoder (`CLSID_CMSH264EncoderMFT`)
+// ---------------------------------------------------------------------------
+
+pub struct WinH264Encoder {
+    mft: u64
+    codec_api: u64
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    out_buf_size: u32
+    provides_samples: bool
+    pts_hns: i64
+    dur_hns: i64
+    nv12_scratch: Vec<u8>
+    raw_out: Vec<u8>
+}
+
+pub fn WinH264Encoder.empty() -> WinH264Encoder {
+    WinH264Encoder {
+        mft: 0
+        codec_api: 0
+        width: 0
+        height: 0
+        fps: 60
+        out_buf_size: 0
+        provides_samples: false
+        pts_hns: 0
+        dur_hns: 166667
+        nv12_scratch: []
+        raw_out: []
+    }
+}
+
+pub fn WinH264Encoder.is_open(enc: WinH264Encoder) -> bool {
+    enc.mft != 0
+}
+
+pub fn WinH264Encoder.open(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Option<WinH264Encoder> needs { WinMf, WinCom } {
+    let w = width & 0xFFFFFFFE
+    let h = height & 0xFFFFFFFE
+    if w < 64 || h < 64 || !mf_ensure_init() {
+        return .None
+    }
+    let eff_fps: u32 = if fps == 0 { 60 } else { fps }
+    let eff_br: u32 = if bitrate_bps < 500_000 { 6_000_000 } else { bitrate_bps }
+
+    let mft: u64 = 0
+    let hr = WinMf.co_create_instance(
+        guid_clsid_h264_encoder(),
+        0,
+        CLSCTX_INPROC_SERVER,
+        guid_iid_imftransform(),
+        mut mft
+    )
+    if hr < 0 || mft == 0 {
+        return .None
+    }
+
+    // Configure low-latency + GOP size via ICodecAPI before setting media types.
+    let codec_api: u64 = 0
+    if WinCom.query_interface(com_vtable_fn(mft, 0), mft, guid_iid_icodecapi(), mut codec_api) >= 0 && codec_api != 0 {
+        let v_true = WinVariant { vt: VT_BOOL, r1: 0, r2: 0, r3: 0, val: 0xFFFF, pad: 0 }
+        let _ = WinCom.codec_set_value(com_vtable_fn(codec_api, 9), codec_api, guid_low_latency(), v_true)
+        let v_gop = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: (eff_fps * 2).to_u64(), pad: 0 }
+        let _ = WinCom.codec_set_value(com_vtable_fn(codec_api, 9), codec_api, guid_codecapi_gop_size(), v_gop)
+    }
+
+    // 1) Set OUTPUT media type FIRST (H.264 Annex-B Main profile) — required by Microsoft H.264 MFT!
+    let out_mt: u64 = 0
+    if WinMf.mf_create_media_type(mut out_mt) < 0 || out_mt == 0 {
+        com_release(codec_api)
+        com_release(mft)
+        return .None
+    }
+    let _ = WinCom.attr_set_guid(com_vtable_fn(out_mt, 24), out_mt, guid_mt_major_type(), guid_media_type_video())
+    let _ = WinCom.attr_set_guid(com_vtable_fn(out_mt, 24), out_mt, guid_mt_subtype(), guid_video_format_h264())
+    let _ = WinCom.attr_set_u32(com_vtable_fn(out_mt, 21), out_mt, guid_mt_avg_bitrate(), eff_br)
+    let _ = WinCom.attr_set_u32(com_vtable_fn(out_mt, 21), out_mt, guid_mt_interlace_mode(), MF_VIDEO_INTERLACE_PROGRESSIVE)
+    let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_frame_size(), com_pack_u64(w, h))
+    let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_frame_rate(), com_pack_u64(eff_fps, 1))
+    let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_pixel_aspect_ratio(), com_pack_u64(1, 1))
+    let _ = WinCom.attr_set_u32(com_vtable_fn(out_mt, 21), out_mt, guid_mt_mpeg2_profile(), E_AVENC_H264_MAIN_PROFILE)
+    let ohr = WinCom.mft_set_type(com_vtable_fn(mft, 16), mft, 0, out_mt, 0)
+    com_release(out_mt)
+    if ohr < 0 {
+        com_release(codec_api)
+        com_release(mft)
+        return .None
+    }
+
+    // 2) Set INPUT media type SECOND (NV12 matching exact width/height/fps).
+    let in_mt: u64 = 0
+    if WinMf.mf_create_media_type(mut in_mt) < 0 || in_mt == 0 {
+        com_release(codec_api)
+        com_release(mft)
+        return .None
+    }
+    let _ = WinCom.attr_set_guid(com_vtable_fn(in_mt, 24), in_mt, guid_mt_major_type(), guid_media_type_video())
+    let _ = WinCom.attr_set_guid(com_vtable_fn(in_mt, 24), in_mt, guid_mt_subtype(), guid_video_format_nv12())
+    let _ = WinCom.attr_set_u32(com_vtable_fn(in_mt, 21), in_mt, guid_mt_interlace_mode(), MF_VIDEO_INTERLACE_PROGRESSIVE)
+    let _ = WinCom.attr_set_u64(com_vtable_fn(in_mt, 22), in_mt, guid_mt_frame_size(), com_pack_u64(w, h))
+    let _ = WinCom.attr_set_u64(com_vtable_fn(in_mt, 22), in_mt, guid_mt_frame_rate(), com_pack_u64(eff_fps, 1))
+    let _ = WinCom.attr_set_u64(com_vtable_fn(in_mt, 22), in_mt, guid_mt_pixel_aspect_ratio(), com_pack_u64(1, 1))
+    let ihr = WinCom.mft_set_type(com_vtable_fn(mft, 15), mft, 0, in_mt, 0)
+    com_release(in_mt)
+    if ihr < 0 {
+        com_release(codec_api)
+        com_release(mft)
+        return .None
+    }
+
+    let osi = MfOutputStreamInfo { dw_flags: 0, cb_size: 0, cb_alignment: 0 }
+    let provides = false
+    let buf_sz: u32 = 524288
+    if WinCom.mft_get_out_info(com_vtable_fn(mft, 7), mft, 0, mut osi) >= 0 {
+        provides = (osi.dw_flags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0
+        if osi.cb_size > buf_sz {
+            buf_sz = osi.cb_size
+        }
+    }
+
+    let _ = WinCom.mft_process_msg(com_vtable_fn(mft, 23), mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+    let _ = WinCom.mft_process_msg(com_vtable_fn(mft, 23), mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+
+    let dur_hns = (10_000_000u64 / eff_fps.to_u64()).to_i64()
+    .Some(WinH264Encoder {
+        mft
+        codec_api
+        width: w
+        height: h
+        fps: eff_fps
+        out_buf_size: buf_sz
+        provides_samples: provides
+        pts_hns: 0
+        dur_hns
+        nv12_scratch: Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3 / 2)
+        raw_out: Vec.with_capacity<u8>(262144)
+    })
+}
+
+pub fn WinH264Encoder.close(mut enc: WinH264Encoder) needs { WinMf, WinCom } {
+    if enc.mft != 0 {
+        let _ = WinCom.mft_process_msg(com_vtable_fn(enc.mft, 23), enc.mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
+        com_release(enc.codec_api)
+        com_release(enc.mft)
+        enc.codec_api = 0
+        enc.mft = 0
+    }
+}
+
+priv fn annexb_contains_idr(data: [u8]) -> bool {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 4 < n {
+        if data[i] == 0 && data[i + 1] == 0 {
+            let nal_pos: u64 = 0
+            if data[i + 2] == 1 {
+                nal_pos = i + 3
+            } else if data[i + 2] == 0 && data[i + 3] == 1 {
+                nal_pos = i + 4
+            }
+            if nal_pos > 0 && nal_pos < n {
+                let ntype = data[nal_pos] & 0x1F
+                if ntype == 5 || ntype == 7 {
+                    return true
+                }
+                i = nal_pos
+                continue
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Encodes one BGRA32 frame (`width x height`) into an Annex-B H.264 access unit appended to `out_au`.
+/// Returns `Some(is_key)` when an encoded frame is ready.
+pub fn WinH264Encoder.encode_bgra_into(
+    mut enc: WinH264Encoder,
+    bgra: [u8],
+    force_key: bool,
+    mut out_au: std.bytes.Bytes
+) -> Option<bool> needs { WinMf, WinCom, WinKernel } {
+    if enc.mft == 0 {
+        return .None
+    }
+    protocol.bgra_to_nv12(enc.width, enc.height, bgra, mut enc.nv12_scratch)
+
+    if force_key && enc.codec_api != 0 {
+        let v_one = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: 1, pad: 0 }
+        let _ = WinCom.codec_set_value(com_vtable_fn(enc.codec_api, 9), enc.codec_api, guid_codecapi_force_keyframe(), v_one)
+    }
+
+    let in_sample = mf_create_sample_with_bytes(enc.nv12_scratch, enc.pts_hns, enc.dur_hns)
+    if in_sample == 0 {
+        return .None
+    }
+    enc.pts_hns += enc.dur_hns
+    let ihr = WinCom.mft_process_input(com_vtable_fn(enc.mft, 24), enc.mft, 0, in_sample, 0)
+    com_release(in_sample)
+    if ihr < 0 {
+        ()
+    }
+
+    let alloc_sample: u64 = if enc.provides_samples {
+        0
+    } else {
+        mf_alloc_empty_sample(enc.out_buf_size)
+    }
+    let odb = MfOutputDataBuffer {
+        dw_stream_id: 0
+        pad0: 0
+        p_sample: alloc_sample
+        dw_status: 0
+        pad1: 0
+        p_events: 0
+    }
+    let status: u32 = 0
+    let ohr = WinCom.mft_process_output(com_vtable_fn(enc.mft, 25), enc.mft, 0, 1, mut odb, mut status)
+    if odb.p_events != 0 {
+        com_release(odb.p_events)
+    }
+    if ohr < 0 || odb.p_sample == 0 {
+        if alloc_sample != 0 { com_release(alloc_sample) }
+        return .None
+    }
+
+    let out_sample = odb.p_sample
+    let clean_pt: u32 = 0
+    let is_key = false
+    if WinCom.attr_get_u32(com_vtable_fn(out_sample, 7), out_sample, guid_sample_ext_clean_point(), mut clean_pt) >= 0 && clean_pt != 0 {
+        is_key = true
+    }
+
+    let got_bytes = false
+    let contig: u64 = 0
+    if WinCom.sample_convert_contig(com_vtable_fn(out_sample, 41), out_sample, mut contig) >= 0 && contig != 0 {
+        let raw_ptr: u64 = 0
+        let max_l: u32 = 0
+        let cur_l: u32 = 0
+        if WinCom.buf_lock(com_vtable_fn(contig, 3), contig, mut raw_ptr, mut max_l, mut cur_l) >= 0 && raw_ptr != 0 && cur_l > 0 {
+            let cl = cur_l.to_u64()
+            if enc.raw_out.len() != cl {
+                enc.raw_out.clear()
+                enc.raw_out.resize_u8(cl, 0)
+            }
+            WinMf.copy_from_raw(mut enc.raw_out, raw_ptr, std.ffi.CSize.from_u64(cl))
+            let _ = WinCom.buf_unlock(com_vtable_fn(contig, 4), contig)
+            out_au.push_bytes(enc.raw_out)
+            if !is_key && annexb_contains_idr(enc.raw_out) {
+                is_key = true
+            }
+            got_bytes = true
+        } else {
+            let _ = WinCom.buf_unlock(com_vtable_fn(contig, 4), contig)
+        }
+        com_release(contig)
+    }
+    com_release(out_sample)
+
+    if got_bytes { .Some(is_key) } else { .None }
+}

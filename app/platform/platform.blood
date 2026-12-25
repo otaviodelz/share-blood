@@ -261,9 +261,9 @@ pub fn font_role_px(role: FontRole) -> f32 {
     }
 }
 
-/// Whether this OS supports Linux GPU H.264 encode/decode.
+/// Whether this OS supports native H.264 encode/decode (VAAPI on Linux, Media Foundation on Windows).
 pub fn platform_supports_h264() -> bool {
-    !(std.os.target() is .Windows)
+    true
 }
 
 /// Whether this OS has a Wayland compositor portal picker.
@@ -271,15 +271,9 @@ pub fn platform_supports_portal() -> bool {
     !(std.os.target() is .Windows)
 }
 
-/// Default codec mode for the current OS:
-/// - Linux: H.264 GPU (VAAPI) — best for 60 FPS video/games across Linux app + all Web browsers.
-/// - Windows: Blood LZ4 — 100% pure Blood with zero external codec DLLs.
+/// Default codec mode: H.264 hardware/native on both Linux (VAAPI) and Windows (Media Foundation).
 pub fn platform_default_codec() -> CodecMode {
-    if platform_supports_h264() {
-        .H264Gpu
-    } else {
-        .BloodLz4
-    }
+    .H264Gpu
 }
 
 /// Human-readable OS platform label for telemetry.
@@ -637,5 +631,57 @@ pub fn PlatformAudioOut.close(mut ao: PlatformAudioOut) needs { SdlAudio, WinMm,
         ao.win.close()
     } else {
         ao.linux.close()
+    }
+}
+
+/// Unified OS-agnostic H.264 Annex-B decoder (libavcodec VAAPI on Linux, Media Foundation COM MFT on Windows).
+pub struct PlatformH264Decoder {
+    linux: H264Decoder
+    win: WinH264Decoder
+}
+
+pub fn PlatformH264Decoder.empty() -> PlatformH264Decoder {
+    PlatformH264Decoder { linux: H264Decoder.empty(), win: WinH264Decoder.empty() }
+}
+
+pub fn PlatformH264Decoder.is_open(dec: PlatformH264Decoder) -> bool {
+    if std.os.target() is .Windows {
+        dec.win.is_open()
+    } else {
+        dec.linux.is_open()
+    }
+}
+
+pub fn PlatformH264Decoder.open() -> Option<PlatformH264Decoder> needs { Av, MemCpy, WinMf, WinCom } {
+    if std.os.target() is .Windows {
+        match WinH264Decoder.open() {
+            .Some(w) => .Some(PlatformH264Decoder { linux: H264Decoder.empty(), win: w })
+            .None => .None
+        }
+    } else {
+        match H264Decoder.open() {
+            .Some(l) => .Some(PlatformH264Decoder { linux: l, win: WinH264Decoder.empty() })
+            .None => .None
+        }
+    }
+}
+
+pub fn PlatformH264Decoder.decode(
+    mut dec: PlatformH264Decoder,
+    au: [u8],
+    mut out_buf: Vec<u8>
+) -> Option<(u32, u32, FrameFormat)> needs { Av, MemCpy, WinMf, WinCom, WinKernel } {
+    if std.os.target() is .Windows {
+        dec.win.decode(au, mut out_buf)
+    } else {
+        dec.linux.decode(au, mut out_buf)
+    }
+}
+
+pub fn PlatformH264Decoder.close(mut dec: PlatformH264Decoder) needs { Av, WinMf, WinCom } {
+    if std.os.target() is .Windows {
+        dec.win.close()
+    } else {
+        dec.linux.close()
     }
 }

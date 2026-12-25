@@ -293,7 +293,107 @@ priv fn transmit_bgra_tile_frame(
     }
 }
 
-/// 100% Pure-Blood Windows native capture + Tile-Delta LZ4 streaming loop (UDP + TCP fallback).
+priv fn win_bitrate_bps(quality: u8, fps: u8) -> u32 {
+    let is60 = fps >= 60
+    if quality == QUALITY_FAST {
+        if is60 { 4_500_000 } else { 2_500_000 }
+    } else if quality == QUALITY_HIGH {
+        if is60 { 10_000_000 } else { 6_000_000 }
+    } else if quality == QUALITY_NATIVE {
+        if is60 { 16_000_000 } else { 12_000_000 }
+    } else {
+        if is60 { 7_000_000 } else { 4_000_000 }
+    }
+}
+
+priv fn transmit_win_h264_frame(
+    fd: std.os.Fd,
+    udp_opt: Option<std.os.Fd>,
+    udp_target: std.sys.SocketAddr,
+    udp_token: u64,
+    mut udp_dgram: std.bytes.Bytes,
+    mut seq: u64,
+    width: u32,
+    height: u32,
+    bgra: [u8],
+    force_key: bool,
+    mut h264_enc: WinH264Encoder,
+    mut tx: std.bytes.Bytes,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    recycle_ch: std.sync.Channel<Vec<u8>>,
+    preview_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) -> bool needs { WinMf, WinCom, WinKernel, std.sys.Net, std.tasks.Tasks } {
+    let hdr_total = protocol.HEADER_LEN + protocol.FRAME_META_LEN
+    tx.clear()
+    tx.resize(hdr_total, 0)
+
+    let enc_res = h264_enc.encode_bgra_into(bgra, force_key, mut tx)
+    let .Some(is_key) = enc_res else {
+        return true
+    }
+    let payload_len = tx.len() - hdr_total
+    if payload_len == 0 {
+        return true
+    }
+    seq += 1
+    let codec: u8 = if is_key { protocol.CODEC_H264_KEY } else { protocol.CODEC_H264_DELTA }
+
+    let sent_udp = false
+    if udp_opt is .Some(ufd) {
+        let au_view = tx.view_range(hdr_total, tx.len())
+        if protocol.udp_send_frame(
+            ufd, udp_target, udp_token, seq,
+            h264_enc.width, h264_enc.height, codec,
+            au_view, mut udp_dgram
+        ) {
+            sent_udp = true
+        }
+    }
+    if !sent_udp {
+        tx.set(0, protocol.MAGIC_0)
+        tx.set(1, protocol.MAGIC_1)
+        tx.set(2, protocol.TAG_FRAME)
+        tx.set(3, 0)
+        tx.put_u32_be(4, (protocol.FRAME_META_LEN + payload_len).to_u32())
+        tx.put_u64_be(8, seq)
+        tx.put_u32_be(16, h264_enc.width)
+        tx.put_u32_be(20, h264_enc.height)
+        tx.set(24, codec)
+        if !write_all_nb(fd, tx, stop_flag) {
+            return false
+        }
+    }
+
+    let want_preview = preview_flag.with({ a => a.load(.Acquire) })
+    if want_preview {
+        let needed = width.to_u64() * height.to_u64() * 4
+        let preview_buf = take_frame_buf(recycle_ch, needed)
+        if preview_buf.len() != needed {
+            preview_buf.clear()
+            preview_buf.resize_u8(needed, 255)
+        }
+        preview_buf.copy_from_slice(0, bgra, 0, needed)
+        push_event(ev_sink, .FrameReady {
+            seq
+            width
+            height
+            payload_bytes: payload_len
+            format: .Bgra
+            data: move preview_buf
+        })
+    } else {
+        push_event(ev_sink, .FrameSent {
+            seq
+            width: h264_enc.width
+            height: h264_enc.height
+            payload_bytes: payload_len
+        })
+    }
+    true
+}
+
+/// 100% Pure-Blood Windows native capture + H.264 Media Foundation / Tile-Delta LZ4 streaming loop (UDP + TCP fallback).
 priv fn win_tile_share_loop(
     fd: std.os.Fd,
     udp_opt: Option<std.os.Fd>,
@@ -303,18 +403,24 @@ priv fn win_tile_share_loop(
     mut tx: std.bytes.Bytes,
     quality: u8,
     target_fps: u8,
+    codec_mode: CodecMode,
     target: CaptureTarget,
     ev_sink: std.sync.Sink<WorkerEvent>,
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> bool needs { WinUser, WinGdi, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+) -> bool needs { WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     let fps = normalize_target_fps(target_fps)
     let frame_period_ns: u64 = if fps == FPS_60 { 16_666_667 } else { 33_333_333 }
     let prof = capture_profile(quality)
+    let bitrate = win_bitrate_bps(quality, fps)
 
     let enc = protocol.TileEncoder.new()
     enc.key_interval = fps.to_u64() * 2
+    let h264_enc = WinH264Encoder.empty()
+    defer h264_enc.close()
+    let use_h264 = codec_mode is .H264Gpu
+
     let ctrl_tx = std.bytes.Bytes.with_capacity(64)
     let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
     let raw_bgra = Vec.with_capacity<u8>(1920 * 1080 * 4)
@@ -343,19 +449,46 @@ priv fn win_tile_share_loop(
             .Some((sw, sh)) => {
                 fail_streak = 0
                 let (dw, dh) = protocol.fit_target_resolution(sw, sh, prof.max_w)
+                let ev_w = dw & 0xFFFFFFFE
+                let ev_h = dh & 0xFFFFFFFE
+
+                if use_h264 && (!h264_enc.is_open() || h264_enc.width != ev_w || h264_enc.height != ev_h) {
+                    h264_enc.close()
+                    match WinH264Encoder.open(ev_w, ev_h, fps.to_u32(), bitrate) {
+                        .Some(opened) => h264_enc = opened
+                        .None => use_h264 = false
+                    }
+                }
+
                 let ok: bool = if dw == sw && dh == sh {
-                    transmit_bgra_tile_frame(
-                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                        mut seq, sw, sh, raw_bgra, force_key,
-                        mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                    )
+                    if use_h264 && h264_enc.is_open() {
+                        transmit_win_h264_frame(
+                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                            mut seq, sw, sh, raw_bgra, force_key,
+                            mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                        )
+                    } else {
+                        transmit_bgra_tile_frame(
+                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                            mut seq, sw, sh, raw_bgra, force_key,
+                            mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                        )
+                    }
                 } else {
                     protocol.scale_bgra_fast(sw, sh, raw_bgra, dw, dh, mut scaled_bgra)
-                    transmit_bgra_tile_frame(
-                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                        mut seq, dw, dh, scaled_bgra, force_key,
-                        mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                    )
+                    if use_h264 && h264_enc.is_open() {
+                        transmit_win_h264_frame(
+                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                            mut seq, dw, dh, scaled_bgra, force_key,
+                            mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                        )
+                    } else {
+                        transmit_bgra_tile_frame(
+                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                            mut seq, dw, dh, scaled_bgra, force_key,
+                            mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                        )
+                    }
                 }
                 force_key = false
                 if !ok {
@@ -840,7 +973,7 @@ priv fn run_share_once(
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> ShareAttemptResult needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) -> ShareAttemptResult needs { Av, MemCpy, WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
     let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
     let fd = match move fd_res {
@@ -921,7 +1054,7 @@ priv fn run_share_once(
     if std.os.target() is .Windows {
         streamed = win_tile_share_loop(
             fd, udp_fd_opt, udp_target, udp_token,
-            mut reader, mut tx, quality, target_fps, target,
+            mut reader, mut tx, quality, target_fps, codec_mode, target,
             ev_sink, recycle_ch, preview_flag, stop_flag
         )
     } else {
@@ -1008,7 +1141,7 @@ priv fn run_share_session(
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, WinUser, WinGdi, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
 
     let addr_opt: Option<std.sys.SocketAddr> = try protocol.resolve_server_addr(server_addr)
@@ -1078,7 +1211,7 @@ priv fn run_watch_once(
     recycle_ch: std.sync.Channel<Vec<u8>>,
     mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> WatchAttemptResult needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> WatchAttemptResult needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, WinMf, WinCom, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
     let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
     let fd = match move fd_res {
@@ -1159,7 +1292,7 @@ priv fn run_watch_once(
     let last_pli_ns: u64 = 0
 
     let tile_dec = protocol.TileDecoder.new()
-    let h264_dec = H264Decoder.empty()
+    let h264_dec = PlatformH264Decoder.empty()
     defer h264_dec.close()
     let h264_got_key = false
     let audio_out = PlatformAudioOut.empty()
@@ -1327,7 +1460,7 @@ priv fn run_watch_once(
                 }
             }
             if !h264_dec.is_open() {
-                if H264Decoder.open() is .Some(opened) {
+                if PlatformH264Decoder.open() is .Some(opened) {
                     h264_dec = opened
                 }
             }
@@ -1407,7 +1540,7 @@ priv fn run_watch_session(
     recycle_ch: std.sync.Channel<Vec<u8>>,
     mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { Av, MemCpy, SdlAudio, WinMm, WinKernel, WinMf, WinCom, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let norm_res = try protocol.normalize_code(raw_code)
     let code = match move norm_res {
         .Ok(c) => c
@@ -1472,7 +1605,7 @@ pub fn run_worker(
     move audio_flag: Shared<Atomic<bool>>,
     move mute_flag: Shared<Atomic<bool>>,
     move stop_flag: Shared<Atomic<bool>>
-) needs { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, WinMf, WinCom, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Sink.release(move ev_sink)
     defer Shared.release_atomic(move preview_flag)
     defer Shared.release_atomic(move audio_flag)

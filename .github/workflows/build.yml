@@ -28,7 +28,7 @@ jobs:
 
       - name: Check & test workspace
         run: |
-          blood pkg fetch
+          blood pkg fetch || blood pkg update
           blood check
           blood test
 
@@ -66,6 +66,7 @@ jobs:
         shell: pwsh
         run: |
           blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { blood pkg update }
           blood check
           blood test
           blood build server.main -o share-blood-server-windows-x64.exe
