@@ -1321,7 +1321,12 @@ priv fn run_watch_once(
                             .Media { meta, payload_offset } => {
                                 let ev = udp_reasm.push(meta, udp_rx.view_range(payload_offset, udp_rx.len()))
                                 if ev is .Complete { seq, width, height, codec, data, dropped_prev } {
-                                    if dropped_prev { need_pli = true }
+                                    if dropped_prev {
+                                        need_pli = true
+                                        if codec == protocol.CODEC_H264_DELTA {
+                                            h264_got_key = false
+                                        }
+                                    }
                                     if codec == protocol.CODEC_TILE_KEY {
                                         tile_batch.clear()
                                         tile_batch.push((seq, width, height, codec, move data))

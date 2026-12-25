@@ -1076,7 +1076,7 @@ priv fn extract_sw_frame_planes(f_ptr: u64, mut out: Vec<u8>) -> Option<(u32, u3
         }
         if out.len() != total {
             out.clear()
-            out.resize_u8(total, 0)
+            out.resize_u8(total, 128)
         }
         copy_plane(y_ptr, y_stride.to_u64(), wu, hu, mut out, 0)
         copy_plane(uv_ptr, uv_stride.to_u64(), wu, uv_rows, mut out, y_size)
@@ -1099,7 +1099,7 @@ priv fn extract_sw_frame_planes(f_ptr: u64, mut out: Vec<u8>) -> Option<(u32, u3
         }
         if out.len() != total {
             out.clear()
-            out.resize_u8(total, 0)
+            out.resize_u8(total, 128)
         }
         copy_plane(y_ptr, y_stride.to_u64(), wu, hu, mut out, 0)
         copy_plane(u_ptr, u_stride.to_u64(), uv_w, uv_h, mut out, y_size)
