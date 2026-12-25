@@ -628,9 +628,9 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 let bar_w: f32 = 172.0
                 draw_hatched_bar(mut pw, Rect { x: lay.fps_30.x, y: fy + 39.0, w: bar_w, h: 11.0 }, bar_ratio)
                 let codec_hint = if s.codec_mode is .BloodLz4 {
-                    "100% Blood · compatível Linux + Windows"
+                    "100% Blood · App Windows + Linux + Web (ideal p/ texto)"
                 } else {
-                    "VAAPI GPU · Linux <-> Linux"
+                    "VAAPI GPU · App Linux + Navegador (recomendado p/ jogos/vídeo)"
                 }
                 pw.draw_text(.MonoSm, lay.fps_30.x + bar_w + 14.0, fy + 37.0, codec_hint, COL_BLOOD)
 

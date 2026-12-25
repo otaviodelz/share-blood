@@ -271,9 +271,15 @@ pub fn platform_supports_portal() -> bool {
     !(std.os.target() is .Windows)
 }
 
-/// Default codec mode for the current OS (Blood LZ4 works identically across Windows and Linux!).
+/// Default codec mode for the current OS:
+/// - Linux: H.264 GPU (VAAPI) — best for 60 FPS video/games across Linux app + all Web browsers.
+/// - Windows: Blood LZ4 — 100% pure Blood with zero external codec DLLs.
 pub fn platform_default_codec() -> CodecMode {
-    .BloodLz4
+    if platform_supports_h264() {
+        .H264Gpu
+    } else {
+        .BloodLz4
+    }
 }
 
 /// Human-readable OS platform label for telemetry.
