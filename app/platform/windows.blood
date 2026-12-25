@@ -53,6 +53,10 @@ priv const FIXED_PITCH_MODERN: u32 = 0x31
 
 priv const SM_CXSCREEN: i32 = 0
 priv const SM_CYSCREEN: i32 = 1
+priv const SM_XVIRTUALSCREEN: i32 = 76
+priv const SM_YVIRTUALSCREEN: i32 = 77
+priv const SM_CXVIRTUALSCREEN: i32 = 78
+priv const SM_CYVIRTUALSCREEN: i32 = 79
 priv const GW_HWNDNEXT: u32 = 2
 priv const PW_RENDERFULLCONTENT: u32 = 0x00000002
 priv const CURSOR_SHOWING: u32 = 0x00000001
@@ -182,6 +186,7 @@ pub shareable extern service WinUser {
     fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
     fn get_top_window(hwnd: u64) -> u64 = "GetTopWindow"
     fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
     fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW"
     fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW"
     fn get_class_name_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetClassNameW"
@@ -1322,7 +1327,22 @@ pub fn WinCapturer.capture(
         return .None
     }
 
-    let (dst_w_u, dst_h_u) = if is_window_capture {
+    let use_screen_window_blit = false
+    if is_window_capture && WinUser.get_foreground_window() == src_hwnd {
+        let vx = WinUser.get_system_metrics(SM_XVIRTUALSCREEN)
+        let vy = WinUser.get_system_metrics(SM_YVIRTUALSCREEN)
+        let vw = WinUser.get_system_metrics(SM_CXVIRTUALSCREEN)
+        let vh = WinUser.get_system_metrics(SM_CYVIRTUALSCREEN)
+        if vw > 0 && vh > 0
+            && origin_x >= vx && origin_y >= vy
+            && (origin_x + src_w) <= (vx + vw)
+            && (origin_y + src_h) <= (vy + vh)
+        {
+            use_screen_window_blit = true
+        }
+    }
+
+    let (dst_w_u, dst_h_u) = if is_window_capture && !use_screen_window_blit {
         (src_w.to_u32(), src_h.to_u32())
     } else {
         protocol.fit_target_resolution(src_w.to_u32(), src_h.to_u32(), max_w)
@@ -1335,7 +1355,7 @@ pub fn WinCapturer.capture(
     }
 
     let captured_ok = false
-    if is_window_capture {
+    if is_window_capture && !use_screen_window_blit {
         if WinUser.print_window(src_hwnd, cap.mem_dc, PW_RENDERFULLCONTENT) != 0 {
             captured_ok = true
         } else {
@@ -1348,12 +1368,12 @@ pub fn WinCapturer.capture(
             }
         }
     } else if dst_w == src_w && dst_h == src_h {
-        if WinGdi.bit_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, 0, 0, SRCCOPY) != 0 {
+        if WinGdi.bit_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, origin_x, origin_y, SRCCOPY) != 0 {
             captured_ok = true
         }
     } else {
         let _ = WinGdi.set_stretch_blt_mode(cap.mem_dc, COLORONCOLOR)
-        if WinGdi.stretch_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, 0, 0, src_w, src_h, SRCCOPY) != 0 {
+        if WinGdi.stretch_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, origin_x, origin_y, src_w, src_h, SRCCOPY) != 0 {
             captured_ok = true
         }
     }

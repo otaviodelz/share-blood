@@ -13,7 +13,7 @@ Package {
             "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "ShowWindow", "UpdateWindow",
             "SetWindowTextW", "GetClientRect", "GetWindowRect", "SetWindowLongPtrW", "GetWindowLongPtrW",
             "SetWindowPos", "GetMonitorInfoW", "MonitorFromWindow", "IsWindow", "IsWindowVisible",
-            "GetTopWindow", "GetWindow", "GetWindowTextW", "GetWindowTextLengthW", "GetClassNameW",
+            "GetTopWindow", "GetWindow", "GetForegroundWindow", "GetWindowTextW", "GetWindowTextLengthW", "GetClassNameW",
             "PeekMessageW", "TranslateMessage", "DispatchMessageW", "LoadCursorW",
             "GetDC", "GetWindowDC", "ReleaseDC", "GetSystemMetrics", "PrintWindow",
             "OpenClipboard", "CloseClipboard", "EmptyClipboard", "GetClipboardData", "SetClipboardData",

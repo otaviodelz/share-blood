@@ -438,17 +438,18 @@ pub fn bgra_to_nv12(width: u32, height: u32, bgra: [u8], mut nv12_out: Vec<u8>) 
             let g11 = bgra[p11 + 1].to_i32()
             let r11 = bgra[p11 + 2].to_i32()
 
-            nv12_out[row0_y + x] = clamp_u8_i32(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16)
-            nv12_out[row0_y + x + 1] = clamp_u8_i32(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16)
-            nv12_out[row1_y + x] = clamp_u8_i32(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16)
-            nv12_out[row1_y + x + 1] = clamp_u8_i32(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16)
+            // BT.601 studio-range Y is mathematically bounded in [16..235] and U/V in [16..240] — zero clamping needed!
+            nv12_out[row0_y + x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).to_u8()
+            nv12_out[row0_y + x + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).to_u8()
+            nv12_out[row1_y + x] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).to_u8()
+            nv12_out[row1_y + x + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).to_u8()
 
-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2
-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2
-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2
+            let r_avg = (r00 + r11 + 1) >> 1
+            let g_avg = (g00 + g11 + 1) >> 1
+            let b_avg = (b00 + b11 + 1) >> 1
 
-            nv12_out[row_uv + x] = clamp_u8_i32(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128)
-            nv12_out[row_uv + x + 1] = clamp_u8_i32(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128)
+            nv12_out[row_uv + x] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).to_u8()
+            nv12_out[row_uv + x + 1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).to_u8()
 
             x += 2
         }

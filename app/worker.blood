@@ -397,7 +397,100 @@ priv fn transmit_win_h264_frame(
     true
 }
 
-/// 100% Pure-Blood Windows native capture + H.264 Media Foundation / Tile-Delta LZ4 streaming loop (UDP + TCP fallback).
+priv enum WinCapMsg {
+    Frame { width: u32, height: u32, bgra: Vec<u8>, switched: bool }
+    CaptureLost
+}
+
+/// Dedicated Windows capture thread so GDI/DWM readback runs concurrently with NV12 + H.264 encoding!
+priv fn win_capture_producer_task(
+    mut cur_target: CaptureTarget,
+    max_w: u32,
+    frame_period_ns: u64,
+    switch_ch: std.sync.Channel<CaptureTarget>,
+    frame_sink: std.sync.Sink<WinCapMsg>,
+    buf_recycle_ch: std.sync.Channel<Vec<u8>>,
+    buf_recycle_sink: std.sync.Sink<Vec<u8>>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    local_stop: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { WinUser, WinGdi, WinMf, std.sys.Clock, std.tasks.Tasks } {
+    let win_cap = WinCapturer.new()
+    defer win_cap.close()
+
+    let fail_streak: u64 = 0
+    let pending_switch = false
+    let next_deadline_ns = std.sys.Clock.now()
+
+    loop {
+        if local_stop.with({ a => a.load(.Acquire) })
+            || stop_flag.with({ a => a.load(.Acquire) })
+            || std.tasks.scope_cancelled()
+        {
+            break
+        }
+
+        while switch_ch.try_recv() is .Ok(next_target) {
+            cur_target = next_target
+            pending_switch = true
+            fail_streak = 0
+            push_event(ev_sink, .SourceSwitched { label: describe_capture_target(cur_target) })
+        }
+
+        let buf = match buf_recycle_ch.try_recv() {
+            .Ok(b) => b
+            .Err(_) => Vec.with_capacity<u8>(1280 * 720 * 4)
+        }
+
+        let cap_opt = platform_capture_win_bgra(mut win_cap, cur_target, max_w, mut buf)
+        match cap_opt {
+            .Some((sw, sh)) => {
+                fail_streak = 0
+                let did_switch = pending_switch
+                let send_res = frame_sink.try_send(.Frame {
+                    width: sw
+                    height: sh
+                    bgra: move buf
+                    switched: did_switch
+                })
+                match move send_res {
+                    .Ok(_) => {
+                        pending_switch = false
+                    }
+                    .Err(.Full { item: dropped }) => {
+                        if dropped is .Frame { bgra: back_buf, .. } {
+                            let _ = buf_recycle_sink.try_send(move back_buf)
+                        }
+                    }
+                    .Err(.Closed { .. }) => break
+                }
+            }
+            .None => {
+                let _ = buf_recycle_sink.try_send(move buf)
+                fail_streak += 1
+                if fail_streak > 45 {
+                    let _ = frame_sink.try_send(.CaptureLost)
+                    break
+                }
+            }
+        }
+
+        next_deadline_ns += frame_period_ns
+        let now_ns = std.sys.Clock.now()
+        if now_ns < next_deadline_ns {
+            let rem_ms = (next_deadline_ns - now_ns) / 1_000_000
+            if rem_ms > 0 {
+                if (try std.tasks.sleep(std.time.millis(rem_ms.to_i64()))).is_err() {
+                    break
+                }
+            }
+        } else if now_ns > next_deadline_ns + frame_period_ns * 2 {
+            next_deadline_ns = now_ns
+        }
+    }
+}
+
+/// 100% Pure-Blood Windows 2-thread pipelined capture + H.264 Media Foundation / Tile-Delta LZ4 streaming loop.
 priv fn win_tile_share_loop(
     fd: std.os.Fd,
     udp_opt: Option<std.os.Fd>,
@@ -424,8 +517,11 @@ priv fn win_tile_share_loop(
     platform_timer_high_res_begin()
     defer platform_timer_high_res_end()
 
-    let win_cap = WinCapturer.new()
-    defer win_cap.close()
+    let frame_ch = std.sync.Channel.new<WinCapMsg>(2)
+    let frame_sink = frame_ch.sink()
+    let cap_recycle_ch = std.sync.Channel.new<Vec<u8>>(3)
+    let cap_recycle_sink = cap_recycle_ch.sink()
+    let local_stop = Shared.new_atomic<bool>(false)
 
     let enc = protocol.TileEncoder.new()
     enc.key_interval = fps.to_u64() * 2
@@ -435,113 +531,150 @@ priv fn win_tile_share_loop(
 
     let ctrl_tx = std.bytes.Bytes.with_capacity(64)
     let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
-    let raw_bgra = Vec.with_capacity<u8>(1920 * 1080 * 4)
     let scaled_bgra = Vec.with_capacity<u8>(1280 * 720 * 4)
     let seq: u64 = 0
-    let fail_streak: u64 = 0
     let force_key = false
-    let next_deadline_ns = std.sys.Clock.now()
+    let initial_target = cur_target.clone()
 
-    loop {
-        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
-            return true
+    scope {
+        let cap_task = fork {
+            let cap_target = initial_target.clone()
+            let f_sink = frame_ch.sink()
+            let r_sink = cap_recycle_ch.sink()
+            let ls = local_stop.share()
+            let sf = stop_flag.share()
+            defer std.sync.Sink.release(move f_sink)
+            defer std.sync.Sink.release(move r_sink)
+            defer Shared.release_atomic(move ls)
+            defer Shared.release_atomic(move sf)
+            win_capture_producer_task(
+                mut cap_target,
+                prof.max_w,
+                frame_period_ns,
+                switch_ch,
+                f_sink,
+                cap_recycle_ch,
+                r_sink,
+                ev_sink,
+                ls,
+                sf
+            )
         }
 
-        // Non-blocking live source switch (keeps room, viewers, and TCP/UDP alive!).
-        while switch_ch.try_recv() is .Ok(next_target) {
-            cur_target = next_target
-            force_key = true
-            fail_streak = 0
-            enc.reset()
-            h264_enc.close()
-            push_event(ev_sink, .SourceSwitched { label: describe_capture_target(cur_target) })
-        }
+        loop {
+            if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+                break
+            }
 
-        let poll_info = poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag)
-        if poll_info.err_msg is .Some(err_msg) {
-            push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
-            return true
-        }
-        if poll_info.need_keyframe {
-            force_key = true
-        }
+            let poll_info = poll_host_server_messages(fd, mut reader, mut ctrl_tx, ev_sink, stop_flag)
+            if poll_info.err_msg is .Some(err_msg) {
+                push_event(ev_sink, .SessionEnded { message: err_msg, is_error: true })
+                break
+            }
+            if poll_info.need_keyframe {
+                force_key = true
+            }
 
-        let cap_opt = platform_capture_win_bgra(mut win_cap, cur_target, prof.max_w, mut raw_bgra)
-        match cap_opt {
-            .Some((sw, sh)) => {
-                fail_streak = 0
-                let (dw, dh) = protocol.fit_target_resolution(sw, sh, prof.max_w)
-                let ev_w = dw & 0xFFFFFFFE
-                let ev_h = dh & 0xFFFFFFFE
-
-                if use_h264 && (!h264_enc.is_open() || h264_enc.width != ev_w || h264_enc.height != ev_h) {
-                    h264_enc.close()
-                    match WinH264Encoder.open(ev_w, ev_h, fps.to_u32(), bitrate) {
-                        .Some(opened) => h264_enc = opened
-                        .None => use_h264 = false
+            // Pull the freshest captured frame (drop older queued frame if 2 are buffered to keep 1-frame latency).
+            let got_frame: Option<(u32, u32, Vec<u8>)> = .None
+            let lost_capture = false
+            loop {
+                match frame_ch.try_recv() {
+                    .Ok(.Frame { width, height, bgra, switched }) => {
+                        if switched {
+                            force_key = true
+                            enc.reset()
+                            h264_enc.close()
+                        }
+                        if got_frame is .Some((_, _, old_buf)) {
+                            let _ = cap_recycle_sink.try_send(move old_buf)
+                        }
+                        got_frame = .Some((width, height, move bgra))
                     }
+                    .Ok(.CaptureLost) => {
+                        lost_capture = true
+                        break
+                    }
+                    .Err(_) => break
                 }
+            }
 
-                let ok: bool = if dw == sw && dh == sh {
-                    if use_h264 && h264_enc.is_open() {
-                        transmit_win_h264_frame(
-                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                            mut seq, sw, sh, raw_bgra, force_key,
-                            mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                        )
-                    } else {
-                        transmit_bgra_tile_frame(
-                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                            mut seq, sw, sh, raw_bgra, force_key,
-                            mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                        )
-                    }
+            if lost_capture {
+                if got_frame is .Some((_, _, old_buf)) {
+                    let _ = cap_recycle_sink.try_send(move old_buf)
+                }
+                push_event(ev_sink, .SessionEnded { message: "janela fechada ou captura Win32 indisponivel", is_error: true })
+                break
+            }
+
+            let .Some((sw, sh, raw_bgra)) = move got_frame else {
+                if (try std.tasks.sleep(std.time.millis(1))).is_err() {
+                    break
+                }
+                continue
+            }
+
+            let (dw, dh) = protocol.fit_target_resolution(sw, sh, prof.max_w)
+            let ev_w = dw & 0xFFFFFFFE
+            let ev_h = dh & 0xFFFFFFFE
+
+            if use_h264 && (!h264_enc.is_open() || h264_enc.width != ev_w || h264_enc.height != ev_h) {
+                h264_enc.close()
+                match WinH264Encoder.open(ev_w, ev_h, fps.to_u32(), bitrate) {
+                    .Some(opened) => h264_enc = opened
+                    .None => use_h264 = false
+                }
+            }
+
+            let ok: bool = if dw == sw && dh == sh {
+                if use_h264 && h264_enc.is_open() {
+                    transmit_win_h264_frame(
+                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                        mut seq, sw, sh, raw_bgra, force_key,
+                        mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                    )
                 } else {
-                    protocol.scale_bgra_fast(sw, sh, raw_bgra, dw, dh, mut scaled_bgra)
-                    if use_h264 && h264_enc.is_open() {
-                        transmit_win_h264_frame(
-                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                            mut seq, dw, dh, scaled_bgra, force_key,
-                            mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                        )
-                    } else {
-                        transmit_bgra_tile_frame(
-                            fd, udp_opt, udp_target, udp_token, mut udp_dgram,
-                            mut seq, dw, dh, scaled_bgra, force_key,
-                            mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
-                        )
-                    }
+                    transmit_bgra_tile_frame(
+                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                        mut seq, sw, sh, raw_bgra, force_key,
+                        mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                    )
                 }
-                force_key = false
-                if !ok {
-                    push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
-                    return true
+            } else {
+                protocol.scale_bgra_fast(sw, sh, raw_bgra, dw, dh, mut scaled_bgra)
+                if use_h264 && h264_enc.is_open() {
+                    transmit_win_h264_frame(
+                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                        mut seq, dw, dh, scaled_bgra, force_key,
+                        mut h264_enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                    )
+                } else {
+                    transmit_bgra_tile_frame(
+                        fd, udp_opt, udp_target, udp_token, mut udp_dgram,
+                        mut seq, dw, dh, scaled_bgra, force_key,
+                        mut enc, mut tx, ev_sink, recycle_ch, preview_flag, stop_flag
+                    )
                 }
             }
-            .None => {
-                fail_streak += 1
-                if fail_streak > 45 {
-                    push_event(ev_sink, .SessionEnded { message: "janela fechada ou captura Win32 indisponivel", is_error: true })
-                    return true
-                }
+            let _ = cap_recycle_sink.try_send(move raw_bgra)
+            force_key = false
+            if !ok {
+                push_event(ev_sink, .SessionEnded { message: "conexao perdida ao enviar quadro", is_error: true })
+                break
             }
         }
 
-        // Drift-free absolute-deadline pacing at 1 ms timer precision.
-        next_deadline_ns += frame_period_ns
-        let now_ns = std.sys.Clock.now()
-        if now_ns < next_deadline_ns {
-            let rem_ms = (next_deadline_ns - now_ns) / 1_000_000
-            if rem_ms > 0 {
-                let slept = try std.tasks.sleep(std.time.millis(rem_ms.to_i64()))
-                if slept.is_err() {
-                    return true
-                }
-            }
-        } else if now_ns > next_deadline_ns + frame_period_ns * 2 {
-            next_deadline_ns = now_ns
-        }
+        local_stop.with({ a => a.store(true, .Release) })
+        std.sync.Sink.close(frame_sink)
+        std.tasks.Task.join_ok(move cap_task)
     }
+
+    std.sync.Sink.release(move frame_sink)
+    std.sync.Channel.release(move frame_ch)
+    std.sync.Sink.release(move cap_recycle_sink)
+    std.sync.Channel.release(move cap_recycle_ch)
+    Shared.release_atomic(move local_stop)
+    true
 }
 
 priv fn linux_audio_capture_task(

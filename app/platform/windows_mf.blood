@@ -10,7 +10,7 @@ priv const MF_VERSION: u32 = 0x00020070 // MF_SDK_VERSION(2) << 16 | MF_API_VERS
 priv const MFSTARTUP_LITE: u32 = 0x1
 
 priv const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2
-priv const E_AVENC_H264_MAIN_PROFILE: u32 = 77
+priv const E_AVENC_H264_BASE_PROFILE: u32 = 66
 priv const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x10000000
 priv const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x10000002
 priv const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x10000003
@@ -164,6 +164,10 @@ priv fn guid_codecapi_rate_control_mode() -> WinGuid {
 
 priv fn guid_codecapi_num_worker_threads() -> WinGuid {
     WinGuid { d1: 0xB0C8BF60, d2: 0x16F7, d3: 0x4951, d4: [0xA3, 0x0B, 0x1D, 0xB1, 0x60, 0x92, 0x93, 0xD6] }
+}
+
+priv fn guid_codecapi_cabac_enable() -> WinGuid {
+    WinGuid { d1: 0xEE6CAD62, d2: 0xD305, d3: 0x4248, d4: [0xA5, 0x0E, 0xE1, 0xB2, 0x55, 0xF7, 0xCA, 0xF8] }
 }
 
 // ---------------------------------------------------------------------------
@@ -669,7 +673,9 @@ pub fn WinH264Encoder.open(width: u32, height: u32, fps: u32, bitrate_bps: u32) 
     if WinCom.query_interface(com_vtable_fn(mft, 0), mft, guid_iid_icodecapi(), mut codec_api) >= 0 && codec_api != 0 {
         let set_fp = com_vtable_fn(codec_api, 9)
         let v_true = WinVariant { vt: VT_BOOL, r1: 0, r2: 0, r3: 0, val: 0xFFFF, pad: 0 }
+        let v_false = WinVariant { vt: VT_BOOL, r1: 0, r2: 0, r3: 0, val: 0, pad: 0 }
         let _ = WinCom.codec_set_value(set_fp, codec_api, guid_low_latency(), v_true)
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_cabac_enable(), v_false)
         let v_zero = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: 0, pad: 0 }
         let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_quality_vs_speed(), v_zero)
         let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_b_picture_count(), v_zero)
@@ -680,7 +686,7 @@ pub fn WinH264Encoder.open(width: u32, height: u32, fps: u32, bitrate_bps: u32) 
         let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_gop_size(), v_gop)
     }
 
-    // 1) Set OUTPUT media type FIRST (H.264 Annex-B Main profile) — required by Microsoft H.264 MFT!
+    // 1) Set OUTPUT media type FIRST (H.264 Annex-B Baseline CAVLC for max real-time 60fps speed!)
     let out_mt: u64 = 0
     if WinMf.mf_create_media_type(mut out_mt) < 0 || out_mt == 0 {
         com_release(codec_api)
@@ -694,7 +700,7 @@ pub fn WinH264Encoder.open(width: u32, height: u32, fps: u32, bitrate_bps: u32) 
     let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_frame_size(), com_pack_u64(w, h))
     let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_frame_rate(), com_pack_u64(eff_fps, 1))
     let _ = WinCom.attr_set_u64(com_vtable_fn(out_mt, 22), out_mt, guid_mt_pixel_aspect_ratio(), com_pack_u64(1, 1))
-    let _ = WinCom.attr_set_u32(com_vtable_fn(out_mt, 21), out_mt, guid_mt_mpeg2_profile(), E_AVENC_H264_MAIN_PROFILE)
+    let _ = WinCom.attr_set_u32(com_vtable_fn(out_mt, 21), out_mt, guid_mt_mpeg2_profile(), E_AVENC_H264_BASE_PROFILE)
     let ohr = WinCom.mft_set_type(com_vtable_fn(mft, 16), mft, 0, out_mt, 0)
     com_release(out_mt)
     if ohr < 0 {
