@@ -37,7 +37,7 @@ priv fn parse_codec_arg(raw: str) -> CodecMode {
     }
 }
 
-priv const DEFAULT_REMOTE_SERVER: str = "163.176.179.101:7878"
+priv const DEFAULT_REMOTE_SERVER: str = "share.otavio-delz.dev.br:7878"
 
 priv fn parse_app_cli(args: Vec<str>, default_server: str, default_web_url: str) -> AppCli {
     let server_addr = default_server.clone()

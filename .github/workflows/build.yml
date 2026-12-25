@@ -52,8 +52,15 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload_win.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSVC & Windows SDK tools (editbin, mt)
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install Blood toolchain (Windows)
         shell: pwsh
@@ -79,29 +86,72 @@ jobs:
           blood build app.main -o share-blood-app-windows-x64.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Set PE Optional Header Subsystem = 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI) so launching
-          # share-blood-app-windows-x64.exe from Explorer never spawns a background CMD window!
-          $exePath = (Resolve-Path "share-blood-app-windows-x64.exe").Path
-          $bytes = [System.IO.File]::ReadAllBytes($exePath)
-          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Invalid MZ header" }
-          $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
-          if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) {
-            throw "Invalid PE signature"
+      - name: Embed Windows icon, VERSIONINFO, asInvoker manifest, GUI subsystem & PE CheckSum
+        shell: pwsh
+        run: |
+          # Compute 4-part Windows PE version matching the upcoming release tag (e.g. 0.1.4.0)
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $verBase = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $lastTag = (git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($lastTag)) {
+              $verBase = "0.1.0"
+            } else {
+              $parts = $lastTag.TrimStart('v').Split('.')
+              $verBase = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+            }
           }
+          $verQuad = "$verBase.0"
+          Write-Host "Embedding Windows PE VERSIONINFO: $verQuad"
+
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile rcedit-x64.exe
+
+          ./rcedit-x64.exe share-blood-app-windows-x64.exe `
+            --set-icon assets/windows/share-blood.ico `
+            --set-file-version $verQuad `
+            --set-product-version $verQuad `
+            --set-version-string ProductName "ShareBlood" `
+            --set-version-string FileDescription "ShareBlood - Screen and Window Sharing" `
+            --set-version-string CompanyName "Otavio Delz" `
+            --set-version-string LegalCopyright "Copyright (c) 2026 Otavio Delz (MIT)" `
+            --set-version-string OriginalFilename "share-blood-app-windows-x64.exe" `
+            --set-version-string InternalName "share-blood-app"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          ./rcedit-x64.exe share-blood-server-windows-x64.exe `
+            --set-icon assets/windows/share-blood.ico `
+            --set-file-version $verQuad `
+            --set-product-version $verQuad `
+            --set-version-string ProductName "ShareBlood Relay Server" `
+            --set-version-string FileDescription "ShareBlood Relay Server (TCP + UDP + Web Viewer)" `
+            --set-version-string CompanyName "Otavio Delz" `
+            --set-version-string LegalCopyright "Copyright (c) 2026 Otavio Delz (MIT)" `
+            --set-version-string OriginalFilename "share-blood-server-windows-x64.exe" `
+            --set-version-string InternalName "share-blood-server"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Embed Windows 10/11 asInvoker + PerMonitorV2 DPI manifest via Windows SDK mt.exe
+          mt.exe -nologo -manifest assets/windows/share-blood.manifest "-outputresource:share-blood-app-windows-x64.exe;#1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Switch app to WINDOWS_GUI (no CMD window) and compute valid PE CheckSum (/RELEASE) via MSVC editbin.exe
+          editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS /RELEASE share-blood-app-windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          editbin.exe /NOLOGO /RELEASE share-blood-server-windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify final PE header: Subsystem == 2 (WINDOWS_GUI) and CheckSum != 0
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path "share-blood-app-windows-x64.exe").Path)
+          $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
           $optOff = $peOff + 24
-          $subOff = $optOff + 68
-          $oldSub = [System.BitConverter]::ToUInt16($bytes, $subOff)
-          if ($oldSub -ne 3 -and $oldSub -ne 2) { throw "Unexpected PE Subsystem: $oldSub" }
-          $bytes[$subOff] = 2
-          $bytes[$subOff + 1] = 0
-          # Clear Optional Header CheckSum (offset +64, 4 bytes) — valid per PE spec for user-mode EXEs.
-          $bytes[$optOff + 64] = 0; $bytes[$optOff + 65] = 0; $bytes[$optOff + 66] = 0; $bytes[$optOff + 67] = 0
-          [System.IO.File]::WriteAllBytes($exePath, $bytes)
-          $newSub = [System.BitConverter]::ToUInt16([System.IO.File]::ReadAllBytes($exePath), $subOff)
-          if ($newSub -ne 2) { throw "Failed to set WINDOWS_GUI subsystem" }
-          Write-Host "Patched share-blood-app-windows-x64.exe PE Subsystem: $oldSub -> $newSub (WINDOWS_GUI)"
+          $checksum = [System.BitConverter]::ToUInt32($bytes, $optOff + 64)
+          $subsystem = [System.BitConverter]::ToUInt16($bytes, $optOff + 68)
+          if ($subsystem -ne 2) { throw "Expected WINDOWS_GUI (2), got Subsystem=$subsystem" }
+          if ($checksum -eq 0) { throw "Expected non-zero PE CheckSum after editbin /RELEASE" }
+          Write-Host ("Verified PE header: Subsystem={0} (WINDOWS_GUI), CheckSum=0x{1:X8}" -f $subsystem, $checksum)
 
       - name: Upload Windows artifacts
+        id: upload_win
         uses: actions/upload-artifact@v4
         with:
           name: share-blood-windows-x64
@@ -159,6 +209,54 @@ jobs:
           path: release-files
           merge-multiple: true
 
+      - name: Sign Windows binaries via SignPath.io (Authenticode)
+        if: steps.version.outputs.skip != 'true' && env.SIGNPATH_TOKEN != '' && env.SIGNPATH_ORG != ''
+        env:
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'share-blood' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.windows.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-windows
+          parameters: |
+            version: ${{ steps.version.outputs.tag }}
+
+      - name: Apply SignPath-signed Windows binaries (when enabled)
+        if: steps.version.outputs.skip != 'true' && env.SIGNPATH_TOKEN != '' && env.SIGNPATH_ORG != ''
+        env:
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          shopt -s globstar nullglob
+          for z in signed-windows/**/*.zip signed-windows/*.zip; do
+            unzip -o "$z" -d signed-windows/extracted
+          done
+          for exe in signed-windows/**/share-blood-*-windows-x64.exe signed-windows/share-blood-*-windows-x64.exe; do
+            echo "Using SignPath-signed binary: $exe"
+            cp -f "$exe" "release-files/$(basename "$exe")"
+          done
+
+      - name: Package Windows ZIP bundle and generate SHA256SUMS.txt
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          mkdir -p bundle-win
+          cp release-files/share-blood-app-windows-x64.exe bundle-win/
+          cp release-files/share-blood-server-windows-x64.exe bundle-win/
+          cp README.md LICENSE bundle-win/
+          (cd bundle-win && zip -9 -r ../release-files/share-blood-windows-x64.zip .)
+          (cd release-files && sha256sum \
+            share-blood-app-windows-x64.exe \
+            share-blood-server-windows-x64.exe \
+            share-blood-windows-x64.zip \
+            share-blood-server-linux-x64 \
+            share-blood-server.service > SHA256SUMS.txt)
+          cat release-files/SHA256SUMS.txt
+
       - name: Create GitHub Release with Linux + Windows binaries
         if: steps.version.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
@@ -173,3 +271,5 @@ jobs:
             release-files/share-blood-server.service
             release-files/share-blood-server-windows-x64.exe
             release-files/share-blood-app-windows-x64.exe
+            release-files/share-blood-windows-x64.zip
+            release-files/SHA256SUMS.txt
