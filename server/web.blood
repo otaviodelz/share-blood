@@ -1,0 +1,1265 @@
+namespace server
+
+// 100% Pure-Blood HTTP/1.1 + RFC 6455 WebSocket Viewer Server for ShareBlood.
+// Zero external dependencies, zero transcoding on the VPS:
+// streams the exact same zero-copy Shared<Vec<u8>> Tile-Delta+LZ4 / H.264 / JPEG / IMA-ADPCM
+// wire packets from `Hub` straight to browser viewers over binary WebSocket frames!
+
+pub const DEFAULT_HTTP_HOST: str = "127.0.0.1"
+pub const DEFAULT_HTTP_PORT: u16 = 7879
+pub const MAX_WEB_HTTP_BYTES: u64 = 16384
+pub const WEB_WS_WORKERS: u64 = 32
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// ---------------------------------------------------------------------------
+// Pure-Blood SHA-1 + Base64 for RFC 6455 WebSocket Handshake
+// ---------------------------------------------------------------------------
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn read_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24)
+        | (b[at + 1].to_u32() << 16)
+        | (b[at + 2].to_u32() << 8)
+        | b[at + 3].to_u32()
+}
+
+/// Computes SHA-1 digest (20 bytes) per FIPS 180-4 (used strictly for RFC 6455 Sec-WebSocket-Accept).
+pub fn sha1_digest(msg: [u8]) -> Vec<u8> {
+    let orig_len_bits: u64 = msg.len() * 8
+    let padded = std.bytes.Bytes.with_capacity(msg.len() + 72)
+    padded.push_bytes(msg)
+    padded.push_byte(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push_byte(0)
+    }
+    padded.push_u64_be(orig_len_bits)
+
+    let h0: u32 = 0x67452301
+    let h1: u32 = 0xEFCDAB89
+    let h2: u32 = 0x98BADCFE
+    let h3: u32 = 0x10325476
+    let h4: u32 = 0xC3D2E1F0
+
+    let data = padded.view_of()
+    let num_blocks = data.len() / 64
+    let w = Vec.new<u32>()
+    for _ in 0..80 {
+        w.push(0)
+    }
+
+    for blk in 0..num_blocks {
+        let base = blk * 64
+        for i in 0..16 {
+            w[i] = read_be32(data, base + i * 4)
+        }
+        for i in 16..80 {
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        for i in 0..80 {
+            let f: u32 = 0
+            let k: u32 = 0
+            if i < 20 {
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                k = 0x5A827999
+            } else if i < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            }
+            let tmp = add32(add32(add32(add32(rotl32(a, 5), f), e), k), w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = tmp
+        }
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes raw bytes as standard RFC 4648 Base64.
+pub fn base64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1: u32 = if i + 1 < n { data[i + 1].to_u32() } else { 0 }
+        let b2: u32 = if i + 2 < n { data[i + 2].to_u32() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+
+        out.push_byte(alpha.byte(((triple >> 18) & 0x3F).to_u64()))
+        out.push_byte(alpha.byte(((triple >> 12) & 0x3F).to_u64()))
+        if i + 1 < n {
+            out.push_byte(alpha.byte(((triple >> 6) & 0x3F).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2 < n {
+            out.push_byte(alpha.byte((triple & 0x3F).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+/// Computes `Sec-WebSocket-Accept` from `Sec-WebSocket-Key` per RFC 6455.
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}$WS_GUID"
+    let digest = sha1_digest(std.bytes.of_str(combined))
+    base64_encode(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 Parser & Helpers
+// ---------------------------------------------------------------------------
+
+priv struct WebReq {
+    method: str
+    path: str
+    query: str
+    ws_key: str
+    upgrade_ws: bool
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_web_request(fd: std.os.Fd) -> Option<WebReq> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let hdr_end: u64 = 0
+    let found = false
+
+    loop {
+        if buf.len() >= MAX_WEB_HTTP_BYTES {
+            return .None
+        }
+        let remain = MAX_WEB_HTTP_BYTES - buf.len()
+        let n_res = try std.sys.Net.recv_upto(fd, mut buf, remain)
+        let n = match move n_res {
+            .Ok(got) => got
+            .Err(_) => return .None
+        }
+        if n == 0 {
+            break
+        }
+        if find_crlfcrlf(buf.view_of()) is .Some(end_i) {
+            hdr_end = end_i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+
+    let hdr_txt = std.text.from_utf8_lossy(buf.view_of()[..hdr_end])
+    let lines = hdr_txt.lines()
+    if lines.is_empty() {
+        return .None
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let (path, query) = match (try target.find("?")).ok() {
+        .Some(q) => {
+            let p = target[..q].clone()
+            let qs = target[(q + 1)..].clone()
+            (p, qs)
+        }
+        .None => (target, "")
+    }
+
+    let ws_key = ""
+    let upgrade_ws = false
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if (try line.find(":")).ok() is .Some(col) {
+            let k = ascii_lower_str(line[..col].trim())
+            let v = line[(col + 1)..].trim()
+            if k == "sec-websocket-key" {
+                ws_key = v
+            } else if k == "upgrade" && ascii_lower_str(v).contains("websocket") {
+                upgrade_ws = true
+            }
+        }
+    }
+
+    .Some(WebReq { method, path, query, ws_key, upgrade_ws })
+}
+
+priv fn extract_query_param(qs: str, want: str) -> str {
+    for pair in qs.split("&") {
+        if (try pair.find("=")).ok() is .Some(eq) {
+            let k = pair[..eq]
+            if k == want {
+                return pair[(eq + 1)..].clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn escape_html_web(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn send_http_text(fd: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    let b = std.bytes.of_str(body)
+    let resp = std.bytes.Bytes.with_capacity(b.len() + 384)
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status)
+    resp.push_str("\r\nContent-Type: ")
+    resp.push_str(content_type)
+    resp.push_str("\r\nContent-Length: ")
+    resp.push_u64(b.len())
+    resp.push_str("\r\nConnection: close")
+    resp.push_str("\r\nX-Content-Type-Options: nosniff")
+    resp.push_str("\r\nX-Frame-Options: DENY")
+    resp.push_str("\r\nReferrer-Policy: no-referrer")
+    resp.push_str("\r\nCache-Control: no-store")
+    resp.push_str("\r\n\r\n")
+    resp.push_bytes(b)
+    let _ = try std.sys.Net.send(fd, resp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 Binary WebSocket Framing (Non-Blocking Safe, Zero-Copy Payload)
+// ---------------------------------------------------------------------------
+
+priv fn build_ws_header(opcode: u8, payload_len: u64, mut hdr: std.bytes.Bytes) {
+    hdr.clear()
+    hdr.push_byte(0x80 | (opcode & 0x0F))
+    if payload_len < 126 {
+        hdr.push_byte(payload_len.to_u8())
+    } else if payload_len <= 65535 {
+        hdr.push_byte(126)
+        hdr.push_u16_be(payload_len.to_u16())
+    } else {
+        hdr.push_byte(127)
+        hdr.push_u64_be(payload_len)
+    }
+}
+
+priv fn write_slice_nb(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    if data.is_empty() {
+        return true
+    }
+    let tmp = std.bytes.Bytes.with_capacity(data.len())
+    tmp.push_bytes(data)
+    let sent: u64 = 0
+    let spins: u64 = 0
+    while sent < tmp.len() {
+        let res = try std.sys.Net.send_from(fd, tmp, sent)
+        match move res {
+            .Ok(0) => return false
+            .Ok(n) => {
+                sent += n
+                spins = 0
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    spins += 1
+                    if spins > 400 {
+                        return false
+                    }
+                    if (try std.tasks.sleep(std.time.millis(2))).is_err() {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Sends one complete WebSocket frame (server->client unmasked) on a non-blocking socket.
+priv fn ws_send_frame_nb(
+    fd: std.os.Fd,
+    opcode: u8,
+    payload: [u8],
+    mut hdr_scratch: std.bytes.Bytes
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    build_ws_header(opcode, payload.len(), mut hdr_scratch)
+    let hview = hdr_scratch.view_of()
+    // Fast path: try scatter-gather write of header + payload in 1 syscall!
+    let first_res = try std.sys.Net.send_vectored2(fd, hview, payload)
+    match move first_res {
+        .Ok(n) => {
+            let hlen = hview.len()
+            let total = hlen + payload.len()
+            if n >= total {
+                return true
+            }
+            if n < hlen {
+                if !write_slice_nb(fd, hview[n..]) { return false }
+                return write_slice_nb(fd, payload)
+            }
+            return write_slice_nb(fd, payload[(n - hlen)..])
+        }
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                if !write_slice_nb(fd, hview) { return false }
+                return write_slice_nb(fd, payload)
+            }
+            false
+        }
+    }
+}
+
+priv enum WsClientEvent {
+    None
+    Closed
+    Ping { payload: Vec<u8> }
+    RequestKeyframe
+}
+
+/// Non-blocking drain of incoming masked WebSocket control frames from browser client.
+priv fn ws_poll_client_nb(
+    fd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes
+) -> WsClientEvent needs { std.sys.Net } {
+    let rd = try std.sys.Net.recv_upto(fd, mut rx_buf, 4096)
+    match move rd {
+        .Ok(0) => return .Closed
+        .Ok(_) => ()
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) {
+                return .Closed
+            }
+        }
+    }
+
+    if rx_buf.len() < 2 {
+        return .None
+    }
+    let view_b = rx_buf.view_of()
+    let b0 = view_b[0]
+    let b1 = view_b[1]
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    let len_code = (b1 & 0x7F).to_u64()
+
+    let pos: u64 = 2
+    let plen: u64 = 0
+    if len_code < 126 {
+        plen = len_code
+    } else if len_code == 126 {
+        if rx_buf.len() < 4 { return .None }
+        plen = (view_b[2].to_u64() << 8) | view_b[3].to_u64()
+        pos = 4
+    } else {
+        // Reject oversized client-to-server frames on a viewer-only socket.
+        return .Closed
+    }
+    if plen > 4096 {
+        return .Closed
+    }
+    let mask_off = pos
+    if masked {
+        pos += 4
+    }
+    if rx_buf.len() < pos + plen {
+        return .None
+    }
+
+    let payload = Vec.with_capacity<u8>(plen)
+    for i in 0..plen {
+        let raw = view_b[pos + i]
+        if masked {
+            let mk = view_b[mask_off + (i % 4)]
+            payload.push(raw ^ mk)
+        } else {
+            payload.push(raw)
+        }
+    }
+
+    let consumed = pos + plen
+    if consumed >= rx_buf.len() {
+        rx_buf.clear()
+    } else {
+        let rem_len = rx_buf.len() - consumed
+        let kept = Vec.with_capacity<u8>(rem_len)
+        for i in consumed..rx_buf.len() {
+            kept.push(view_b[i])
+        }
+        rx_buf.clear()
+        rx_buf.push_bytes(kept)
+    }
+
+    if opcode == 0x08 {
+        return .Closed
+    }
+    if opcode == 0x09 {
+        return .Ping { payload }
+    }
+    if opcode == 0x01 || opcode == 0x02 {
+        let txt = std.text.from_utf8_lossy(payload).trim()
+        if txt == "PLI" || txt == "KEYFRAME" {
+            return .RequestKeyframe
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket Viewer Session (Directly backed by Hub zero-copy Shared<Vec<u8>>)
+// ---------------------------------------------------------------------------
+
+priv fn handle_ws_viewer_session(
+    fd: std.os.Fd,
+    raw_code: str,
+    ws_key: str,
+    hub: view Shared<Mutex<Hub>>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let accept = ws_accept_key(ws_key)
+    let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    if (try std.sys.Net.send(fd, std.bytes.of_str(hs))).is_err() {
+        return
+    }
+
+    let ws_hdr = std.bytes.Bytes.with_capacity(16)
+    let wire_buf = std.bytes.Bytes.with_capacity(128)
+    let code_opt = (try protocol.normalize_code(raw_code)).ok()
+    let .Some(code) = move code_opt else {
+        protocol.encode(.Error { code: protocol.ERR_INVALID_CODE, message: "Codigo de sala invalido" }, mut wire_buf)
+        let _ = ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr)
+        let _ = ws_send_frame_nb(fd, 0x08, [], mut ws_hdr)
+        return
+    }
+
+    let join_res = Shared.with_mutex(hub) { mut h =>
+        (try h.join_room_with_token(code)).ok() ?? .NotFound
+    }
+    let (initial_viewers, viewer_token) = match join_res {
+        .Joined { viewers, viewer_token } => (viewers, viewer_token)
+        .Full => {
+            protocol.encode(.Error { code: protocol.ERR_ROOM_FULL, message: "Sala atingiu o limite de espectadores" }, mut wire_buf)
+            let _ = ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr)
+            let _ = ws_send_frame_nb(fd, 0x08, [], mut ws_hdr)
+            return
+        }
+        .NotFound => {
+            protocol.encode(.Error { code: protocol.ERR_ROOM_NOT_FOUND, message: "Sala nao encontrada ou encerrada" }, mut wire_buf)
+            let _ = ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr)
+            let _ = ws_send_frame_nb(fd, 0x08, [], mut ws_hdr)
+            return
+        }
+    }
+
+    defer {
+        Shared.with_mutex(hub) { mut h =>
+            h.leave_room_with_token(code, viewer_token)
+        }
+        if verbose {
+            let pretty = protocol.format_code(code)
+            let _ = try std.sys.Stdio.write_out("[server] espectador web saiu da sala $pretty\n")
+        }
+    }
+
+    if verbose {
+        let pretty = protocol.format_code(code)
+        let _ = try std.sys.Stdio.write_out("[server] espectador web entrou na sala $pretty ($initial_viewers assistindo)\n")
+    }
+
+    // Request an immediate keyframe so browser playback starts right away!
+    Shared.with_mutex(hub) { mut h =>
+        h.request_keyframe(code)
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    wire_buf.clear()
+    protocol.encode(.Joined { code: code.clone(), viewers: initial_viewers }, mut wire_buf)
+    if !ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr) {
+        return
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(1024)
+    let last_seq: u64 = 0
+    let last_audio_seq: u64 = 0
+    let last_viewers: u32 = initial_viewers
+    let keepalive_ticks: u64 = 0
+
+    loop {
+        if std.tasks.scope_cancelled() {
+            wire_buf.clear()
+            protocol.encode(.StopShare, mut wire_buf)
+            let _ = ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr)
+            break
+        }
+
+        match ws_poll_client_nb(fd, mut rx_buf) {
+            .Closed => break
+            .Ping { payload } => {
+                if !ws_send_frame_nb(fd, 0x0A, payload, mut ws_hdr) {
+                    break
+                }
+            }
+            .RequestKeyframe => {
+                Shared.with_mutex(hub) { mut h =>
+                    h.request_keyframe(code)
+                }
+            }
+            .None => ()
+        }
+
+        // Forward latest audio packet if available (zero-copy via Shared<Vec<u8>>).
+        let audio_opt = Shared.with_mutex(hub) { mut h =>
+            h.poll_viewer_audio(code, last_audio_seq)
+        }
+        match move audio_opt {
+            .Some((aseq, apkt)) => {
+                last_audio_seq = aseq
+                let ok_a = apkt.with({ bytes =>
+                    ws_send_frame_nb(fd, 0x02, bytes, mut ws_hdr)
+                })
+                Shared.release(move apkt)
+                if !ok_a {
+                    break
+                }
+            }
+            .None => ()
+        }
+
+        // Forward next video frame (zero-copy via Shared<Vec<u8>>).
+        let poll = Shared.with_mutex(hub) { mut h =>
+            h.poll_viewer(code, last_seq)
+        }
+        match move poll {
+            .Closed => {
+                wire_buf.clear()
+                protocol.encode(.StopShare, mut wire_buf)
+                let _ = ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr)
+                let _ = ws_send_frame_nb(fd, 0x08, [], mut ws_hdr)
+                break
+            }
+            .Active { viewers, frame_seq, frame_packet, wait_flag } => {
+                let did_send = false
+                if viewers != last_viewers {
+                    last_viewers = viewers
+                    wire_buf.clear()
+                    protocol.encode(.ViewerCount { count: viewers }, mut wire_buf)
+                    if !ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr) {
+                        match move frame_packet { .Some(p) => Shared.release(move p), .None => () }
+                        Shared.release(move wait_flag)
+                        break
+                    }
+                    did_send = true
+                }
+                match move frame_packet {
+                    .Some(shared_pkt) => {
+                        last_seq = frame_seq
+                        let sent_ok = shared_pkt.with({ bytes =>
+                            ws_send_frame_nb(fd, 0x02, bytes, mut ws_hdr)
+                        })
+                        Shared.release(move shared_pkt)
+                        if !sent_ok {
+                            Shared.release(move wait_flag)
+                            break
+                        }
+                        did_send = true
+                    }
+                    .None => ()
+                }
+                if did_send {
+                    keepalive_ticks = 0
+                    Shared.release(move wait_flag)
+                    continue
+                }
+                let woke = wait_flag.with({ f => f.wait_cancel(.Some(200_000_000)) })
+                Shared.release(move wait_flag)
+                if std.tasks.scope_cancelled() {
+                    break
+                }
+                if !woke {
+                    keepalive_ticks += 1
+                    if keepalive_ticks >= 50 {
+                        keepalive_ticks = 0
+                        if !ws_send_frame_nb(fd, 0x09, [], mut ws_hdr) {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// blood-lang.org-styled Web Viewer UI (Canvas LZ4 + WebCodecs H.264 + IMA-ADPCM)
+// ---------------------------------------------------------------------------
+
+priv fn web_base_css() -> str {
+    """
+    :root {
+      --bg: #0a0a0c; --surface: #121216; --surface-2: #18181f;
+      --border: #262630; --text: #d8d8df; --muted: #7a7a8a;
+      --crimson: #da384a; --ink: #0a0a0c; --ok: #38c172;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+      background-image: radial-gradient(ellipse 65% 45% at 15% 0%, rgba(218, 56, 74, 0.14), transparent 70%);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+    }
+    .page { display: flex; flex-direction: column; height: 100vh; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; }
+    .brand-title { font-size: 17px; font-weight: 800; letter-spacing: 0.06em; color: var(--crimson); }
+    .pill {
+      display: inline-block; padding: 2px 7px; font-size: 11px; font-weight: 700;
+      letter-spacing: 0.04em; text-transform: uppercase; border-radius: 2px;
+      background: var(--crimson); color: var(--ink);
+    }
+    .pill-ok { background: rgba(56, 193, 114, 0.18); color: var(--ok); border: 1px solid rgba(56, 193, 114, 0.45); }
+    .pill-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+    .stats { display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 12px; }
+    .stats strong { color: var(--text); }
+    .controls { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      padding: 6px 12px; border-radius: 2px; font-family: inherit; font-size: 12px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer;
+      border: 1px solid #3a3a48; background: var(--surface-2); color: var(--text);
+    }
+    .btn:hover { border-color: var(--text); }
+    .btn-primary { background: var(--crimson); color: var(--ink); border-color: var(--crimson); }
+    .btn-primary:hover { background: #ea4d5e; }
+    .stage {
+      flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center;
+      background: #050507; overflow: hidden;
+    }
+    canvas { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; }
+    .overlay {
+      position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 12px; background: rgba(10, 10, 12, 0.82); text-align: center; padding: 20px;
+    }
+    .overlay.hidden { display: none; }
+    .home-card {
+      max-width: 440px; width: 92%; margin: 14vh auto 0; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 3px; padding: 28px;
+    }
+    input[type="text"] {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      padding: 11px 12px; font-family: inherit; font-size: 18px; letter-spacing: 0.14em;
+      text-transform: uppercase; text-align: center; outline: none; border-radius: 2px;
+    }
+    input[type="text"]:focus { border-color: var(--crimson); }
+    input[type="range"] { width: 84px; accent-color: var(--crimson); }
+    """
+}
+
+priv fn web_droplet_svg() -> str {
+    "<svg width=\"16\" height=\"21\" viewBox=\"0 0 20 26\" fill=\"none\"><path d=\"M10 1.2C10 1.2 18.2 10.6 18.2 16.4C18.2 21.0 14.5 24.8 10 24.8C5.5 24.8 1.8 21.0 1.8 16.4C1.8 10.6 10 1.2 10 1.2Z\" fill=\"#da384a\"/></svg>"
+}
+
+/// Renders the landing page (`GET /`) where a viewer can enter a room code.
+pub fn render_web_home_page() -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push_str("<title>SHAREBLOOD · Assistir no Navegador</title><style>")
+    out.push_str(web_base_css())
+    out.push_str("</style></head><body><div class=\"home-card\">")
+    out.push_str("<div class=\"brand\" style=\"margin-bottom:14px\">")
+    out.push_str(web_droplet_svg())
+    out.push_str("<span class=\"brand-title\">SHAREBLOOD</span>")
+    out.push_str("<span class=\"pill\">WEB VIEWER</span></div>")
+    out.push_str("<p style=\"color:var(--muted);margin:0 0 18px\">Digite o codigo da sala de 6 caracteres para assistir em tempo real direto no navegador.</p>")
+    out.push_str("<form id=\"join-form\"><input id=\"code-in\" type=\"text\" maxlength=\"8\" placeholder=\"ABC-123\" required autofocus>")
+    out.push_str("<div style=\"margin-top:14px\"><button class=\"btn btn-primary\" style=\"width:100%;padding:10px\" type=\"submit\">Assistir Transmissao</button></div>")
+    out.push_str("</form></div><script>")
+    out.push_str("document.getElementById('join-form').addEventListener('submit',function(e){e.preventDefault();var c=document.getElementById('code-in').value.toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length>=4){window.location.href='/watch/'+encodeURIComponent(c);}});")
+    out.push_str("</script></body></html>")
+    out.into_str_lossy()
+}
+
+/// Renders the real-time Canvas + WebCodecs + WebAudio viewer page (`GET /watch/<CODE>`).
+pub fn render_web_watch_page(raw_code: str) -> str {
+    let (norm, pretty) = match (try protocol.normalize_code(raw_code)).ok() {
+        .Some(c) => (c.clone(), protocol.format_code(c))
+        .None => (raw_code.clone(), raw_code.clone())
+    }
+    let esc_pretty = escape_html_web(pretty)
+    let esc_norm = escape_html_web(norm)
+
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push_str("<title>SHAREBLOOD · $esc_pretty</title><style>")
+    out.push_str(web_base_css())
+    out.push_str("</style></head><body><div class=\"page\" id=\"app-root\" data-code=\"$esc_norm\">")
+
+    // Top bar
+    out.push_str("<div class=\"topbar\"><div class=\"brand\">")
+    out.push_str(web_droplet_svg())
+    out.push_str("<span class=\"brand-title\">SHAREBLOOD</span>")
+    out.push_str("<span class=\"pill pill-muted\" id=\"st-pill\">CONECTANDO</span>")
+    out.push_str("<strong style=\"letter-spacing:0.08em\">$esc_pretty</strong></div>")
+    out.push_str("<div class=\"stats\">")
+    out.push_str("<span id=\"st-res\">--x--</span>")
+    out.push_str("<span id=\"st-fps\" style=\"color:var(--crimson);font-weight:700\">0 fps</span>")
+    out.push_str("<span id=\"st-codec\">--</span>")
+    out.push_str("<span id=\"st-viewers\">0 online</span>")
+    out.push_str("</div><div class=\"controls\">")
+    out.push_str("<button class=\"btn\" id=\"btn-audio\" type=\"button\">Ativar Som</button>")
+    out.push_str("<input id=\"vol-slider\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" title=\"Volume\">")
+    out.push_str("<button class=\"btn btn-primary\" id=\"btn-fs\" type=\"button\">Tela Cheia</button>")
+    out.push_str("</div></div>")
+
+    // Video Stage
+    out.push_str("<div class=\"stage\" id=\"stage\">")
+    out.push_str("<canvas id=\"screen\"></canvas>")
+    out.push_str("<div class=\"overlay\" id=\"overlay\">")
+    out.push_str("<div class=\"brand\">")
+    out.push_str(web_droplet_svg())
+    out.push_str("<span class=\"brand-title\" id=\"ov-title\">Conectando na sala $esc_pretty...</span></div>")
+    out.push_str("<p style=\"color:var(--muted);margin:0\" id=\"ov-msg\">Aguardando quadros do apresentador</p>")
+    out.push_str("<button class=\"btn btn-primary\" id=\"ov-retry\" style=\"display:none\" type=\"button\">Tentar Novamente</button>")
+    out.push_str("</div></div>")
+
+    // Self-contained pure-JS ShareBlood binary wire + LZ4 Tile-Delta + WebCodecs H.264 + IMA-ADPCM player
+    out.push_str("<script>")
+    out.push_str("""
+(function(){
+  var root = document.getElementById('app-root');
+  var code = root.getAttribute('data-code') || '';
+  var canvas = document.getElementById('screen');
+  var ctx = canvas.getContext('2d', { alpha: false });
+  var stage = document.getElementById('stage');
+  var overlay = document.getElementById('overlay');
+  var ovTitle = document.getElementById('ov-title');
+  var ovMsg = document.getElementById('ov-msg');
+  var ovRetry = document.getElementById('ov-retry');
+  var stPill = document.getElementById('st-pill');
+  var stRes = document.getElementById('st-res');
+  var stFps = document.getElementById('st-fps');
+  var stCodec = document.getElementById('st-codec');
+  var stViewers = document.getElementById('st-viewers');
+  var btnAudio = document.getElementById('btn-audio');
+  var volSlider = document.getElementById('vol-slider');
+  var btnFs = document.getElementById('btn-fs');
+
+  // --- Reusable Tile-Delta + LZ4 buffers ---
+  var fbImg = null, fbW = 0, fbH = 0;
+  var lz4Out = new Uint8Array(0);
+
+  function lz4DecompressBlock(src, srcOff, srcLen, dstLen) {
+    if (lz4Out.length < dstLen) lz4Out = new Uint8Array(dstLen);
+    var sp = srcOff, se = srcOff + srcLen, dp = 0;
+    while (sp < se) {
+      var token = src[sp++];
+      var litLen = token >>> 4;
+      if (litLen === 15) {
+        var b;
+        do { b = src[sp++]; litLen += b; } while (b === 255 && sp < se);
+      }
+      if (litLen > 0) {
+        lz4Out.set(src.subarray(sp, sp + litLen), dp);
+        sp += litLen; dp += litLen;
+      }
+      if (sp >= se) break;
+      var offset = src[sp] | (src[sp + 1] << 8);
+      sp += 2;
+      if (offset === 0) return -1;
+      var matchLen = (token & 15) + 4;
+      if ((token & 15) === 15) {
+        var b2;
+        do { b2 = src[sp++]; matchLen += b2; } while (b2 === 255 && sp < se);
+      }
+      var mp = dp - offset;
+      if (mp < 0 || dp + matchLen > dstLen) return -1;
+      for (var k = 0; k < matchLen; k++) {
+        lz4Out[dp++] = lz4Out[mp++];
+      }
+    }
+    return dp;
+  }
+
+  function decodeTileFrame(w, h, payload, pOff, pLen) {
+    if (pLen < 4) return false;
+    var dv = new DataView(payload.buffer, payload.byteOffset + pOff, pLen);
+    var uncompLen = dv.getUint32(0, false);
+    if (uncompLen < 8 || uncompLen > 64000000) return false;
+    var got = lz4DecompressBlock(payload, pOff + 4, pLen - 4, uncompLen);
+    if (got < 8) return false;
+
+    if (fbW !== w || fbH !== h || !fbImg) {
+      canvas.width = w; canvas.height = h;
+      fbW = w; fbH = h;
+      fbImg = ctx.createImageData(w, h);
+    }
+    var rdv = new DataView(lz4Out.buffer, 0, got);
+    var tileCount = rdv.getUint32(4, false);
+    var off = 8;
+    var dst = fbImg.data;
+    var minX = w, minY = h, maxX = 0, maxY = 0;
+    for (var t = 0; t < tileCount; t++) {
+      if (off + 8 > got) break;
+      var tx = rdv.getUint16(off, false);
+      var ty = rdv.getUint16(off + 2, false);
+      var tw = rdv.getUint16(off + 4, false);
+      var th = rdv.getUint16(off + 6, false);
+      off += 8;
+      var rowBytes = tw * 4;
+      if (off + rowBytes * th > got) break;
+      if (tx < minX) minX = tx;
+      if (ty < minY) minY = ty;
+      if (tx + tw > maxX) maxX = tx + tw;
+      if (ty + th > maxY) maxY = ty + th;
+      for (var r = 0; r < th; r++) {
+        var dstRow = ((ty + r) * w + tx) * 4;
+        var srcRow = off + r * rowBytes;
+        for (var c = 0; c < rowBytes; c += 4) {
+          dst[dstRow + c]     = lz4Out[srcRow + c + 2];
+          dst[dstRow + c + 1] = lz4Out[srcRow + c + 1];
+          dst[dstRow + c + 2] = lz4Out[srcRow + c];
+          dst[dstRow + c + 3] = 255;
+        }
+      }
+      off += rowBytes * th;
+    }
+    if (maxX > minX && maxY > minY) {
+      ctx.putImageData(fbImg, 0, 0, minX, minY, maxX - minX, maxY - minY);
+    }
+    return true;
+  }
+
+  // --- WebCodecs H.264 Annex-B Hardware Decoder ---
+  var h264Dec = null, h264Configured = false, h264NeedKey = true, h264Ts = 0;
+  function detectAvcCodec(bytes) {
+    for (var i = 0; i + 7 < bytes.length; i++) {
+      var sc = (bytes[i] === 0 && bytes[i+1] === 0 && bytes[i+2] === 1) ? 3 :
+               (bytes[i] === 0 && bytes[i+1] === 0 && bytes[i+2] === 0 && bytes[i+3] === 1) ? 4 : 0;
+      if (sc > 0 && ((bytes[i + sc] & 0x1f) === 7)) {
+        var p = bytes[i + sc + 1].toString(16).padStart(2, '0');
+        var c = bytes[i + sc + 2].toString(16).padStart(2, '0');
+        var l = bytes[i + sc + 3].toString(16).padStart(2, '0');
+        return 'avc1.' + p + c + l;
+      }
+    }
+    return 'avc1.420028';
+  }
+  function decodeH264Frame(w, h, isKey, payload, pOff, pLen) {
+    if (typeof VideoDecoder === 'undefined') {
+      ovTitle.textContent = 'H.264 WebCodecs indisponivel neste navegador';
+      ovMsg.textContent = 'Troque o apresentador para BLOOD LZ4 ou abra no Chrome/Edge/Firefox recente.';
+      overlay.classList.remove('hidden');
+      return;
+    }
+    var chunkBytes = payload.slice(pOff, pOff + pLen);
+    if (isKey || !h264Configured) {
+      if (!isKey) return;
+      var codecStr = detectAvcCodec(chunkBytes);
+      if (!h264Dec || h264Dec.state === 'closed') {
+        h264Dec = new VideoDecoder({
+          output: function(frame) {
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+            }
+            ctx.drawImage(frame, 0, 0);
+            frame.close();
+            overlay.classList.add('hidden');
+          },
+          error: function() {
+            h264Configured = false; h264NeedKey = true;
+            if (ws && ws.readyState === 1) ws.send('PLI');
+          }
+        });
+      }
+      h264Dec.configure({ codec: codecStr, optimizeForLatency: true });
+      h264Configured = true;
+      h264NeedKey = false;
+    }
+    if (h264NeedKey) return;
+    h264Ts += 16667;
+    try {
+      h264Dec.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: h264Ts,
+        data: chunkBytes
+      }));
+    } catch(_e) {
+      h264NeedKey = true;
+      if (ws && ws.readyState === 1) ws.send('PLI');
+    }
+  }
+
+  // --- Stereo 48 kHz IMA-ADPCM + Web Audio Player ---
+  var IMA_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+  var IMA_STEP = [
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+    130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+    1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+    27086,29794,32767
+  ];
+  var audioCtx = null, gainNode = null, audioEnabled = false, nextPlayTime = 0;
+
+  function updateAudioUi() {
+    btnAudio.textContent = audioEnabled ? 'Som: ON' : 'Ativar Som';
+    if (gainNode) gainNode.gain.value = audioEnabled ? (parseInt(volSlider.value, 10) / 100) : 0;
+  }
+  btnAudio.addEventListener('click', function(){
+    if (!audioCtx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        audioCtx = new AC({ sampleRate: 48000 });
+        gainNode = audioCtx.createGain();
+        gainNode.connect(audioCtx.destination);
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    audioEnabled = !audioEnabled;
+    nextPlayTime = 0;
+    updateAudioUi();
+  });
+  volSlider.addEventListener('input', updateAudioUi);
+
+  function playAdpcm(sampleRate, channels, payload, pOff, pLen) {
+    if (!audioEnabled || !audioCtx || pLen < 8) return;
+    var dv = new DataView(payload.buffer, payload.byteOffset + pOff, pLen);
+    var lp = dv.getInt16(0, true), li = Math.max(0, Math.min(88, payload[pOff + 2]));
+    var rp = dv.getInt16(4, true), ri = Math.max(0, Math.min(88, payload[pOff + 6]));
+    var nibs = pLen - 8;
+    var frames = nibs + 1;
+    var abuf = audioCtx.createBuffer(2, frames, sampleRate || 48000);
+    var chL = abuf.getChannelData(0), chR = abuf.getChannelData(1);
+    chL[0] = lp / 32768; chR[0] = rp / 32768;
+    for (var i = 0; i < nibs; i++) {
+      var pk = payload[pOff + 8 + i];
+      var cL = pk & 15;
+      var sL = IMA_STEP[li], dL = sL >> 3;
+      if (cL & 4) dL += sL; if (cL & 2) dL += sL >> 1; if (cL & 1) dL += sL >> 2;
+      lp = Math.max(-32768, Math.min(32767, (cL & 8) ? (lp - dL) : (lp + dL)));
+      li = Math.max(0, Math.min(88, li + IMA_IDX[cL]));
+      chL[i + 1] = lp / 32768;
+
+      var cR = (pk >>> 4) & 15;
+      var sR = IMA_STEP[ri], dR = sR >> 3;
+      if (cR & 4) dR += sR; if (cR & 2) dR += sR >> 1; if (cR & 1) dR += sR >> 2;
+      rp = Math.max(-32768, Math.min(32767, (cR & 8) ? (rp - dR) : (rp + dR)));
+      ri = Math.max(0, Math.min(88, ri + IMA_IDX[cR]));
+      chR[i + 1] = rp / 32768;
+    }
+    var now = audioCtx.currentTime;
+    if (nextPlayTime < now || nextPlayTime > now + 0.18) nextPlayTime = now + 0.03;
+    var src = audioCtx.createBufferSource();
+    src.buffer = abuf;
+    src.connect(gainNode);
+    src.start(nextPlayTime);
+    nextPlayTime += abuf.duration;
+  }
+
+  // --- Fullscreen ---
+  btnFs.addEventListener('click', function(){
+    if (!document.fullscreenElement) {
+      if (stage.requestFullscreen) stage.requestFullscreen();
+    } else if (document.exitFullscreen) {
+      document.exitFullscreen();
+    }
+  });
+
+  // --- WebSocket Wire Client ---
+  var ws = null, frameCount = 0, imgBusy = false, reconnectTimer = null;
+  setInterval(function(){
+    stFps.textContent = frameCount + ' fps';
+    frameCount = 0;
+  }, 1000);
+
+  function setStatus(label, ok) {
+    stPill.textContent = label;
+    stPill.className = ok ? 'pill pill-ok' : 'pill pill-muted';
+  }
+
+  function handleWirePacket(buf) {
+    var u8 = new Uint8Array(buf);
+    if (u8.length < 8 || u8[0] !== 83 || u8[1] !== 66) return;
+    var tag = u8[2];
+    var dv = new DataView(buf);
+    var plen = dv.getUint32(4, false);
+    if (8 + plen > u8.length) return;
+
+    if (tag === 4) { // TAG_JOINED
+      var viewers = dv.getUint32(8, false);
+      stViewers.textContent = viewers + ' online';
+      setStatus('AO VIVO', true);
+      ovTitle.textContent = 'Conectado!';
+      ovMsg.textContent = 'Aguardando primeiro quadro...';
+    } else if (tag === 6) { // TAG_VIEWER_COUNT
+      stViewers.textContent = dv.getUint32(8, false) + ' online';
+    } else if (tag === 7) { // TAG_STOP_SHARE
+      setStatus('ENCERRADA', false);
+      ovTitle.textContent = 'Transmissao encerrada';
+      ovMsg.textContent = 'O apresentador parou o compartilhamento.';
+      ovRetry.style.display = 'inline-block';
+      overlay.classList.remove('hidden');
+    } else if (tag === 8) { // TAG_ERROR
+      var msg = new TextDecoder().decode(u8.subarray(9, 8 + plen));
+      setStatus('ERRO', false);
+      ovTitle.textContent = msg || 'Sala indisponivel';
+      ovMsg.textContent = 'Confira o codigo ou tente novamente.';
+      ovRetry.style.display = 'inline-block';
+      overlay.classList.remove('hidden');
+    } else if (tag === 5 && plen >= 17) { // TAG_FRAME
+      var w = dv.getUint32(16, false);
+      var h = dv.getUint32(20, false);
+      var codec = u8[24];
+      var dOff = 25, dLen = plen - 17;
+      stRes.textContent = w + 'x' + h;
+      frameCount++;
+      if (codec === 6 || codec === 7) {
+        stCodec.textContent = 'BLOOD LZ4';
+        if (decodeTileFrame(w, h, u8, dOff, dLen)) overlay.classList.add('hidden');
+      } else if (codec === 4 || codec === 5) {
+        stCodec.textContent = 'H.264 GPU';
+        decodeH264Frame(w, h, codec === 4, u8, dOff, dLen);
+      } else if ((codec === 1 || codec === 2) && !imgBusy) {
+        stCodec.textContent = codec === 1 ? 'JPEG' : 'PNG';
+        imgBusy = true;
+        var blob = new Blob([u8.subarray(dOff, dOff + dLen)], { type: codec === 1 ? 'image/jpeg' : 'image/png' });
+        createImageBitmap(blob).then(function(bmp){
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width; canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          overlay.classList.add('hidden');
+          imgBusy = false;
+        }).catch(function(){ imgBusy = false; });
+      } else if (codec === 3 && dLen >= w * h * 4) {
+        stCodec.textContent = 'RGBA';
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        var id = new ImageData(new Uint8ClampedArray(buf, dOff, w * h * 4), w, h);
+        ctx.putImageData(id, 0, 0);
+        overlay.classList.add('hidden');
+      }
+    } else if (tag === 14 && plen >= 14) { // TAG_AUDIO
+      var sr = dv.getUint32(16, false);
+      var ch = u8[20];
+      var acodec = u8[21];
+      if (acodec === 8) playAdpcm(sr, ch, u8, 22, plen - 14);
+    }
+  }
+
+  function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    ovRetry.style.display = 'none';
+    setStatus('CONECTANDO', false);
+    var proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + window.location.host + '/ws?code=' + encodeURIComponent(code));
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = function(ev){ if (ev.data instanceof ArrayBuffer) handleWirePacket(ev.data); };
+    ws.onclose = function(){
+      if (stPill.textContent === 'AO VIVO') {
+        setStatus('RECONECTANDO', false);
+        reconnectTimer = setTimeout(connect, 2000);
+      }
+    };
+  }
+  ovRetry.addEventListener('click', connect);
+  connect();
+})();
+""")
+    out.push_str("</script></div></body></html>")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// HTTP / WebSocket Connection Dispatcher & Accept Loop
+// ---------------------------------------------------------------------------
+
+priv fn handle_web_client(
+    move fd: std.os.Fd,
+    hub: view Shared<Mutex<Hub>>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    let .Some(req) = read_web_request(fd) else {
+        return
+    }
+    if req.method != "GET" {
+        send_http_text(fd, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed")
+        return
+    }
+    if req.path == "/healthz" {
+        send_http_text(fd, "200 OK", "application/json", "{\"status\":\"ok\"}")
+        return
+    }
+    if req.path == "/ws" && req.upgrade_ws && !req.ws_key.is_empty() {
+        let code = extract_query_param(req.query, "code")
+        handle_ws_viewer_session(fd, code, req.ws_key, hub, verbose)
+        return
+    }
+    if req.path == "/" || req.path == "" {
+        send_http_text(fd, "200 OK", "text/html; charset=utf-8", render_web_home_page())
+        return
+    }
+    if req.path.starts_with("/watch/") {
+        let code = req.path[7..].clone()
+        send_http_text(fd, "200 OK", "text/html; charset=utf-8", render_web_watch_page(code))
+        return
+    }
+    if req.path.starts_with("/r/") {
+        let code = req.path[3..].clone()
+        send_http_text(fd, "200 OK", "text/html; charset=utf-8", render_web_watch_page(code))
+        return
+    }
+    send_http_text(fd, "404 Not Found", "text/plain; charset=utf-8", "Not Found")
+}
+
+priv fn web_worker_loop(
+    ch: view std.sync.Channel<std.os.Fd>,
+    move hub: Shared<Mutex<Hub>>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer Shared.release_mutex_with(move hub) { move h => h.close() }
+    loop {
+        let next = try ch.recv()
+        match move next {
+            .Ok(fd) => handle_web_client(move fd, hub, verbose)
+            .Err(_) => break
+        }
+    }
+}
+
+/// Runs the HTTP + WebSocket viewer server on `http_listener`, sharing the same `Hub`.
+pub fn serve_web_listener(
+    http_listener: std.os.Fd,
+    move hub: Shared<Mutex<Hub>>,
+    verbose: bool
+) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer Shared.release_mutex_with(move hub) { move h => h.close() }
+
+    let ch = std.sync.Channel.new<std.os.Fd>(WEB_WS_WORKERS * 2)
+    let _ = try std.sys.Net.set_nonblocking(http_listener, true)
+
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WEB_WS_WORKERS {
+            let w = fork {
+                let h_ref = hub.share()
+                web_worker_loop(ch, move h_ref, verbose)
+            }
+            workers.push_linear(move w)
+        }
+
+        loop {
+            if std.tasks.scope_cancelled() {
+                break
+            }
+            let acc = try std.sys.Net.accept_nonblocking(http_listener)
+            match move acc {
+                .Ok(client_fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                    match ch.try_send(move client_fd) {
+                        .Ok(_) => ()
+                        .Err(.Full { item: dropped }) => std.sys.Net.close_quiet(move dropped)
+                        .Err(.Closed { item: dropped }) => {
+                            std.sys.Net.close_quiet(move dropped)
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        if (try std.tasks.sleep(std.time.millis(10))).is_err() {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(ch)
+        Vec.drain_with(move workers) { move w =>
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}

@@ -632,10 +632,11 @@ priv fn worker_loop(
     }
 }
 
-/// Runs the relay server accept loop + optional UDP media relay until cancelled.
-pub fn serve_listener_with_config(
+/// Runs the relay server accept loop + optional UDP media relay + optional HTTP/WebSocket viewer server.
+pub fn serve_listener_full(
     listener: std.os.Fd,
     udp_socket: Option<std.os.Fd>,
+    http_listener: Option<std.os.Fd>,
     cfg: ServerConfig
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let hub_inner = Hub.new_with_limits(cfg.max_rooms, cfg.max_viewers)?
@@ -665,6 +666,18 @@ pub fn serve_listener_with_config(
                 }
             }
             tasks.push_linear(move ut)
+        }
+
+        if http_listener.is_some() {
+            let wt = fork {
+                let hub_ref = hub.share()
+                if http_listener is .Some(hfd) {
+                    serve_web_listener(hfd, move hub_ref, cfg.verbose)
+                } else {
+                    Shared.release_mutex_with(move hub_ref) { move h => h.close() }
+                }
+            }
+            tasks.push_linear(move wt)
         }
 
         let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -721,6 +734,22 @@ pub fn serve_listener_with_config(
     std.sync.Channel.close_drain(move ch) { move fd =>
         std.sys.Net.close_quiet(move fd)
     }
+}
+
+/// Runs the relay server accept loop + optional UDP media relay until cancelled.
+pub fn serve_listener_with_config(
+    listener: std.os.Fd,
+    udp_socket: Option<std.os.Fd>,
+    cfg: ServerConfig
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let no_http: Option<std.os.Fd> = .None
+    defer {
+        match move no_http {
+            .Some(hfd) => std.sys.Net.close_quiet(move hfd)
+            .None => ()
+        }
+    }
+    serve_listener_full(listener, udp_socket, no_http, cfg)?
 }
 
 /// Convenience wrapper running TCP-only relay on `listener` (keeps existing callers/tests intact).

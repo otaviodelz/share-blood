@@ -6,6 +6,7 @@ namespace app
 priv struct AppCli {
     server_addr: str
     password: str
+    web_url: str
     auto_share: bool
     auto_portal: bool
     auto_watch: str
@@ -39,6 +40,7 @@ priv fn parse_codec_arg(raw: str) -> CodecMode {
 priv fn parse_app_cli(args: Vec<str>) -> AppCli {
     let server_addr = protocol.DEFAULT_ADDR
     let password = ""
+    let web_url = ""
     let auto_share = false
     let auto_portal = false
     let auto_watch = ""
@@ -59,6 +61,9 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
             i += 2
         } else if a == "--password" && i + 1 < args.len() {
             password = args[i + 1].clone()
+            i += 2
+        } else if a == "--web-url" && i + 1 < args.len() {
+            web_url = args[i + 1].clone()
             i += 2
         } else if a == "--share" {
             auto_share = true
@@ -91,7 +96,7 @@ priv fn parse_app_cli(args: Vec<str>) -> AppCli {
         }
     }
 
-    AppCli { server_addr, password, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, no_audio, show_help }
+    AppCli { server_addr, password, web_url, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, no_audio, show_help }
 }
 
 priv fn stop_active_session(mut pw: PlatformWindow, mut state: AppState, stop_flag: view Shared<Atomic<bool>>) {
@@ -422,6 +427,12 @@ priv fn handle_click(
                 if pw.clipboard_set(pretty) {
                     state.copied_until_ns = now_ns + 2_000_000_000
                 }
+            } else if rect_contains(lay.copy_link_btn, px, py) {
+                let pretty = protocol.format_code(state.active_code)
+                let url = "${state.web_base_url}/watch/$pretty"
+                if pw.clipboard_set(url) {
+                    state.link_copied_until_ns = now_ns + 2_000_000_000
+                }
             } else if platform_supports_audio_capture() && rect_contains(lay.audio_btn, px, py) {
                 state.host_audio = !state.host_audio
                 audio_flag.with({ a => a.store(state.host_audio, .Release) })
@@ -472,6 +483,11 @@ priv fn run_ui_loop(
 
     let state = AppState.new(cli.server_addr)
     state.password_input = cli.password.clone()
+    if !cli.web_url.is_empty() {
+        state.web_base_url = cli.web_url.clone()
+    } else if cli.server_addr.starts_with("127.0.0.1") || cli.server_addr.starts_with("localhost") {
+        state.web_base_url = "http://127.0.0.1:7879"
+    }
     state.quality = cli.quality
     state.target_fps = cli.target_fps
     state.codec_mode = cli.codec_mode
@@ -504,7 +520,7 @@ priv fn run_ui_loop(
         }
 
         let now_ns = std.sys.Clock.now()
-        let copied_active = now_ns < state.copied_until_ns
+        let copied_active = now_ns < state.copied_until_ns || now_ns < state.link_copied_until_ns
         if copied_active != prev_copied_active {
             prev_copied_active = copied_active
             needs_redraw = true

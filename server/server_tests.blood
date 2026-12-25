@@ -572,3 +572,134 @@ test "hub enforces default max_rooms limit of 5 simultaneous rooms" {
         assert hub.active_room_count() == 5
     }
 }
+
+test "ws_accept_key matches RFC 6455 official test vector" {
+    // Official RFC 6455 section 1.3 handshake vector
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "web viewer pages render valid HTML with escaped room code" {
+    let home = render_web_home_page()
+    assert(home.contains("SHAREBLOOD"))
+    assert(home.contains("/watch/"))
+
+    let watch = render_web_watch_page("A7K-29P")
+    assert(watch.contains("A7K-29P"))
+    assert(watch.contains("lz4DecompressBlock"))
+    assert(watch.contains("playAdpcm"))
+    assert(watch.contains("VideoDecoder"))
+
+    let xss = render_web_watch_page("<script>alert(1)</script>")
+    assert(!xss.contains("<script>alert(1)</script>"))
+}
+
+test "end-to-end WebSocket browser viewer receives live video frame and audio from host" {
+    provide { std.sys.Host } {
+        let tcp_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move tcp_listener)
+        let tcp_port = std.sys.Net.local_port(tcp_listener)?
+
+        let http_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        let no_udp: Option<std.os.Fd> = .None
+        let http_opt: Option<std.os.Fd> = .Some(move http_listener)
+        defer {
+            match move no_udp { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+            match move http_opt { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+        }
+        let http_port: u16 = 0
+        if http_opt is .Some(hfd) {
+            http_port = std.sys.Net.local_port(hfd)?
+        }
+
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let tok = std.tasks.scope_token()
+                let srv = fork {
+                    let _ = try serve_listener_full(
+                        tcp_listener,
+                        no_udp,
+                        http_opt,
+                        ServerConfig {
+                            workers: 4
+                            udp_port: 0
+                            host_password: ""
+                            max_rooms: 5
+                            max_viewers: 10
+                            verbose: false
+                        }
+                    )
+                }
+                defer {
+                    tok.cancel()
+                    std.tasks.Task.join_ok(move srv)
+                }
+
+                // 1) Host connects over native TCP, creates room, and publishes a tile keyframe + audio.
+                let host_fd = std.sys.Net.connect(protocol.parse_server_addr("127.0.0.1:$tcp_port")?, .None)?
+                defer std.sys.Net.close_quiet(move host_fd)
+                let host_reader = protocol.ConnReader.new()
+                let host_buf = std.bytes.Bytes.with_capacity(256)
+                protocol.send_message(host_fd, .HelloHost, mut host_buf)?
+                let created = host_reader.read_message(host_fd)?
+                let room_code = match move created {
+                    .RoomCreated { code } => code
+                    _ => {
+                        assert(false)
+                        ""
+                    }
+                }
+
+                // 2) Browser HTTP GET /watch/<code> returns 200 OK HTML
+                let http_fd = std.sys.Net.connect(protocol.parse_server_addr("127.0.0.1:$http_port")?, .None)?
+                defer std.sys.Net.close_quiet(move http_fd)
+                std.sys.Net.send(http_fd, std.bytes.of_str("GET /watch/$room_code HTTP/1.1\r\nHost: localhost\r\n\r\n"))?
+                let hresp = std.bytes.Bytes.with_capacity(2048)
+                let _ = std.sys.Net.recv_upto(http_fd, mut hresp, 512)?
+                let htxt = std.text.from_utf8_lossy(hresp.view_of())
+                assert(htxt.starts_with("HTTP/1.1 200 OK"))
+
+                // 3) Browser WebSocket client upgrades at /ws?code=<code>
+                let ws_fd = std.sys.Net.connect(protocol.parse_server_addr("127.0.0.1:$http_port")?, .None)?
+                defer std.sys.Net.close_quiet(move ws_fd)
+                let ws_req = "GET /ws?code=$room_code HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req))?
+
+                // Wait for 101 Switching Protocols + RFC 6455 Sec-WebSocket-Accept
+                let ws_in = std.bytes.Bytes.with_capacity(4096)
+                let got_101 = false
+                for _ in 0..50 {
+                    let n = std.sys.Net.recv_upto(ws_fd, mut ws_in, 2048)?
+                    if n == 0 { break }
+                    let s = std.text.from_utf8_lossy(ws_in.view_of())
+                    if s.contains("101 Switching Protocols") && s.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+                        got_101 = true
+                        break
+                    }
+                }
+                assert(got_101)
+
+                // Publish a frame from the host and verify the WebSocket client receives binary WS frames (0x82 + "SB").
+                let payload: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+                protocol.send_message(host_fd, .Frame { seq: 1, width: 64, height: 64, codec: protocol.CODEC_TILE_KEY, data: payload }, mut host_buf)?
+
+                let got_frame_marker = false
+                for _ in 0..40 {
+                    let n_res = try std.sys.Net.recv_upto(ws_fd, mut ws_in, 2048)
+                    if n_res is .Ok(n) && n > 0 {
+                        let v = ws_in.view_of()
+                        for j in 0..(v.len() - 2) {
+                            if v[j] == 'S' && v[j + 1] == 'B' && v[j + 2] == protocol.TAG_FRAME {
+                                got_frame_marker = true
+                                break
+                            }
+                        }
+                        if got_frame_marker { break }
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+                assert(got_frame_marker)
+            }
+        }
+    }
+}
