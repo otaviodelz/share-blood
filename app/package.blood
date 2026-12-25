@@ -30,7 +30,11 @@ Package {
             "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader",
             "waveOutReset", "waveOutClose", "timeBeginPeriod", "timeEndPeriod",
             "CoInitializeEx", "CoCreateInstance",
-            "MFStartup", "MFCreateMediaType", "MFCreateSample", "MFCreateMemoryBuffer"
+            "MFStartup", "MFCreateMediaType", "MFCreateSample", "MFCreateMemoryBuffer",
+            "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetTimeouts",
+            "WinHttpSetOption", "WinHttpSendRequest", "WinHttpReceiveResponse",
+            "WinHttpQueryHeaders", "WinHttpCloseHandle",
+            "ShellExecuteW"
         ]
         linux: Link {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
@@ -39,7 +43,7 @@ Package {
             libs: ["SDL3", "freetype", "avcodec", "avutil"]
         }
         windows: Link {
-            libs: ["user32", "gdi32", "kernel32", "winmm", "ole32", "mfplat"]
+            libs: ["user32", "gdi32", "kernel32", "winmm", "ole32", "mfplat", "winhttp", "shell32"]
         }
     } }
 }

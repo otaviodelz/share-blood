@@ -27,6 +27,16 @@ priv const MF_E_NO_MORE_TYPES: i32 = -1072875847             // 0xC00D36B9
 priv const VT_BOOL: u16 = 11
 priv const VT_UI4: u16 = 19
 
+// WASAPI Core Audio Loopback constants (48 kHz stereo S16LE auto-converted by Windows Audio Engine)
+priv const CLSCTX_ALL: u32 = 0x17
+priv const WASAPI_ERENDER: u32 = 0
+priv const WASAPI_ECONSOLE: u32 = 0
+priv const AUDCLNT_SHAREMODE_SHARED: u32 = 0
+priv const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x00020000
+priv const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x80000000
+priv const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x08000000
+priv const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x00000002
+
 @repr(C)
 @derive(Copy, Eq)
 pub struct WinGuid {
@@ -170,6 +180,23 @@ priv fn guid_codecapi_cabac_enable() -> WinGuid {
     WinGuid { d1: 0xEE6CAD62, d2: 0xD305, d3: 0x4248, d4: [0xA5, 0x0E, 0xE1, 0xB2, 0x55, 0xF7, 0xCA, 0xF8] }
 }
 
+// WASAPI Core Audio GUIDs (mmdeviceapi.h / audioclient.h)
+priv fn guid_clsid_mmdevice_enumerator() -> WinGuid {
+    WinGuid { d1: 0xBCDE0395, d2: 0xE52F, d3: 0x467C, d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+}
+
+priv fn guid_iid_immdevice_enumerator() -> WinGuid {
+    WinGuid { d1: 0xA95664D2, d2: 0x9614, d3: 0x4F35, d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+}
+
+priv fn guid_iid_iaudioclient() -> WinGuid {
+    WinGuid { d1: 0x1CB9AD4C, d2: 0xDBFA, d3: 0x4C32, d4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+}
+
+priv fn guid_iid_iaudiocaptureclient() -> WinGuid {
+    WinGuid { d1: 0xC8ADBD64, d2: 0xE71E, d3: 0x48A0, d4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17] }
+}
+
 // ---------------------------------------------------------------------------
 // Windows Media Foundation & COM FFI Services (mfplat.dll + ole32.dll + @indirect)
 // ---------------------------------------------------------------------------
@@ -221,6 +248,33 @@ pub shareable extern service WinCom {
 
     // ICodecAPI
     @indirect fn codec_set_value(fp: u64, obj: u64, api: WinGuid, val: WinVariant) -> i32
+
+    // WASAPI Core Audio (IMMDeviceEnumerator, IMMDevice, IAudioClient, IAudioCaptureClient)
+    @indirect fn mm_get_default_endpoint(fp: u64, obj: u64, flow: u32, role: u32, mut pp_dev: u64) -> i32
+    @indirect fn mm_device_activate(fp: u64, obj: u64, iid: WinGuid, cls_ctx: u32, act_params: u64, mut ppv: u64) -> i32
+    @indirect fn ac_initialize(
+        fp: u64,
+        obj: u64,
+        share_mode: u32,
+        stream_flags: u32,
+        buf_dur: i64,
+        period: i64,
+        wfx: WinWaveFormatEx,
+        session_guid: u64
+    ) -> i32
+    @indirect fn ac_noargs(fp: u64, obj: u64) -> i32
+    @indirect fn ac_get_service(fp: u64, obj: u64, riid: WinGuid, mut ppv: u64) -> i32
+    @indirect fn acc_get_buffer(
+        fp: u64,
+        obj: u64,
+        mut pp_data: u64,
+        mut num_frames: u32,
+        mut flags: u32,
+        dev_pos: u64,
+        qpc_pos: u64
+    ) -> i32
+    @indirect fn acc_release_buffer(fp: u64, obj: u64, num_frames: u32) -> i32
+    @indirect fn acc_next_packet_size(fp: u64, obj: u64, mut num_frames: u32) -> i32
 }
 
 // ---------------------------------------------------------------------------
@@ -880,4 +934,173 @@ pub fn WinH264Encoder.encode_bgra_into(
     com_release(out_sample)
 
     if got_bytes { .Some(is_key) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 100% Pure-Blood Windows WASAPI Loopback System Audio Capturer (zero DLLs)
+// ---------------------------------------------------------------------------
+
+pub struct WinAudioCapturer {
+    audio_client: u64
+    capture_client: u64
+    chunk_scratch: Vec<u8>
+}
+
+pub fn WinAudioCapturer.empty() -> WinAudioCapturer {
+    WinAudioCapturer { audio_client: 0, capture_client: 0, chunk_scratch: [] }
+}
+
+pub fn WinAudioCapturer.is_open(cap: WinAudioCapturer) -> bool {
+    cap.audio_client != 0 && cap.capture_client != 0
+}
+
+/// Opens the default Windows playback device in WASAPI Loopback mode with hardware-friendly
+/// OS auto-conversion directly to 48 kHz stereo 16-bit signed PCM (`4 bytes/frame`).
+pub fn WinAudioCapturer.open() -> Option<WinAudioCapturer> needs { WinMf, WinCom } {
+    let _ = WinMf.co_initialize_ex(0, COINIT_MULTITHREADED)
+
+    let enumerator: u64 = 0
+    if WinMf.co_create_instance(
+        guid_clsid_mmdevice_enumerator(),
+        0,
+        CLSCTX_ALL,
+        guid_iid_immdevice_enumerator(),
+        mut enumerator
+    ) < 0 || enumerator == 0 {
+        return .None
+    }
+
+    let device: u64 = 0
+    let dhr = WinCom.mm_get_default_endpoint(
+        com_vtable_fn(enumerator, 4),
+        enumerator,
+        WASAPI_ERENDER,
+        WASAPI_ECONSOLE,
+        mut device
+    )
+    com_release(enumerator)
+    if dhr < 0 || device == 0 {
+        return .None
+    }
+
+    let audio_client: u64 = 0
+    let ahr = WinCom.mm_device_activate(
+        com_vtable_fn(device, 3),
+        device,
+        guid_iid_iaudioclient(),
+        CLSCTX_ALL,
+        0,
+        mut audio_client
+    )
+    com_release(device)
+    if ahr < 0 || audio_client == 0 {
+        return .None
+    }
+
+    let wfx = WinWaveFormatEx {
+        w_format_tag: 1
+        n_channels: 2
+        n_samples_per_sec: 48000
+        n_avg_bytes_per_sec: 192000
+        n_block_align: 4
+        w_bits_per_sample: 16
+        cb_size: 0
+    }
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    let ihr = WinCom.ac_initialize(
+        com_vtable_fn(audio_client, 3),
+        audio_client,
+        AUDCLNT_SHAREMODE_SHARED,
+        flags,
+        1_000_000,
+        0,
+        wfx,
+        0
+    )
+    if ihr < 0 {
+        com_release(audio_client)
+        return .None
+    }
+
+    let capture_client: u64 = 0
+    let shr = WinCom.ac_get_service(
+        com_vtable_fn(audio_client, 14),
+        audio_client,
+        guid_iid_iaudiocaptureclient(),
+        mut capture_client
+    )
+    if shr < 0 || capture_client == 0 {
+        com_release(audio_client)
+        return .None
+    }
+
+    if WinCom.ac_noargs(com_vtable_fn(audio_client, 10), audio_client) < 0 {
+        com_release(capture_client)
+        com_release(audio_client)
+        return .None
+    }
+
+    .Some(WinAudioCapturer {
+        audio_client
+        capture_client
+        chunk_scratch: Vec.with_capacity<u8>(16384)
+    })
+}
+
+/// Drains all available WASAPI loopback PCM packets (48 kHz stereo S16LE) into `out`.
+/// Returns total PCM bytes appended.
+pub fn WinAudioCapturer.read_pcm_into(mut cap: WinAudioCapturer, mut out: std.bytes.Bytes) -> u64 needs { WinMf, WinCom } {
+    if !cap.is_open() {
+        return 0
+    }
+    let total_bytes: u64 = 0
+    let next_fp = com_vtable_fn(cap.capture_client, 5)
+    let get_fp = com_vtable_fn(cap.capture_client, 3)
+    let rel_fp = com_vtable_fn(cap.capture_client, 4)
+
+    for _ in 0..16 {
+        let pkt_frames: u32 = 0
+        if WinCom.acc_next_packet_size(next_fp, cap.capture_client, mut pkt_frames) < 0 || pkt_frames == 0 {
+            break
+        }
+        let data_ptr: u64 = 0
+        let got_frames: u32 = 0
+        let buf_flags: u32 = 0
+        let ghr = WinCom.acc_get_buffer(get_fp, cap.capture_client, mut data_ptr, mut got_frames, mut buf_flags, 0, 0)
+        if ghr < 0 {
+            break
+        }
+        if got_frames > 0 {
+            let byte_n = got_frames.to_u64() * 4
+            if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr == 0 {
+                // Silent packet: skip writing audio samples (keeps CPU & bandwidth at zero while silent!).
+                ()
+            } else {
+                if cap.chunk_scratch.len() < byte_n {
+                    cap.chunk_scratch.clear()
+                    cap.chunk_scratch.resize_u8(byte_n, 0)
+                }
+                let dst_slice = cap.chunk_scratch.slice_mut(0, byte_n)
+                WinMf.copy_from_raw(mut dst_slice, data_ptr, std.ffi.CSize.from_u64(byte_n))
+                out.push_bytes(cap.chunk_scratch[0..byte_n])
+                total_bytes += byte_n
+            }
+            let _ = WinCom.acc_release_buffer(rel_fp, cap.capture_client, got_frames)
+        }
+    }
+    total_bytes
+}
+
+pub fn WinAudioCapturer.close(mut cap: WinAudioCapturer) needs { WinMf, WinCom } {
+    if cap.audio_client != 0 {
+        let _ = WinCom.ac_noargs(com_vtable_fn(cap.audio_client, 11), cap.audio_client)
+    }
+    if cap.capture_client != 0 {
+        com_release(cap.capture_client)
+        cap.capture_client = 0
+    }
+    if cap.audio_client != 0 {
+        com_release(cap.audio_client)
+        cap.audio_client = 0
+    }
 }

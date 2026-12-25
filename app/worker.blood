@@ -25,6 +25,7 @@ pub enum WorkerEvent {
     SourceSwitched { label: str }
     WatchJoined { code: str, viewers: u32, udp_active: bool }
     LiveTimeSynced { elapsed_secs: u64 }
+    UpdateAvailable { version: str }
     ViewerCountUpdated { count: u32 }
     FrameSent { seq: u64, width: u32, height: u32, payload_bytes: u64 }
     FrameReady { seq: u64, width: u32, height: u32, payload_bytes: u64, format: FrameFormat, data: Vec<u8> }
@@ -490,12 +491,88 @@ priv fn win_capture_producer_task(
     }
 }
 
+/// Dedicated Windows WASAPI Loopback system audio capture thread (48 kHz stereo IMA-ADPCM, zero video FPS impact!).
+priv fn win_audio_capture_task(
+    udp_opt: Option<std.os.Fd>,
+    udp_target: std.sys.SocketAddr,
+    udp_token: u64,
+    tcp_audio_sink: std.sync.Sink<Vec<u8>>,
+    audio_flag: view Shared<Atomic<bool>>,
+    stop_flag: view Shared<Atomic<bool>>
+) needs { WinMf, WinCom, std.sys.Net, std.tasks.Tasks } {
+    let cap_opt = WinAudioCapturer.open()
+    let .Some(cap) = move cap_opt else {
+        return
+    }
+    defer cap.close()
+
+    let pcm_buf = std.bytes.Bytes.with_capacity(16384)
+    let pcm_pos: u64 = 0
+    let adpcm_buf = std.bytes.Bytes.with_capacity(1024)
+    let dgram_buf = std.bytes.Bytes.with_capacity(1200)
+    let aseq: u64 = 0
+
+    loop {
+        if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            break
+        }
+        if pcm_pos >= 8192 {
+            let rem = pcm_buf.len() - pcm_pos
+            if rem > 0 {
+                pcm_buf.copy_within(0, pcm_pos, rem)
+                pcm_buf.truncate(rem)
+            } else {
+                pcm_buf.clear()
+            }
+            pcm_pos = 0
+        }
+
+        let got_bytes = cap.read_pcm_into(mut pcm_buf)
+        let enabled = audio_flag.with({ a => a.load(.Acquire) })
+        while pcm_buf.len() - pcm_pos >= protocol.AUDIO_PCM_FRAME_BYTES {
+            let frame_pcm = pcm_buf.view_range(pcm_pos, pcm_pos + protocol.AUDIO_PCM_FRAME_BYTES)
+            pcm_pos += protocol.AUDIO_PCM_FRAME_BYTES
+            if !enabled || protocol.pcm_is_silent(frame_pcm) {
+                continue
+            }
+            adpcm_buf.clear()
+            let enc_n = protocol.encode_adpcm_stereo_into(frame_pcm, mut adpcm_buf)
+            if enc_n == 0 {
+                continue
+            }
+            aseq += 1
+            if udp_opt is .Some(ufd) {
+                protocol.encode_udp_audio(
+                    udp_token,
+                    aseq,
+                    protocol.AUDIO_SAMPLE_RATE,
+                    protocol.AUDIO_CHANNELS,
+                    protocol.CODEC_AUDIO_ADPCM,
+                    adpcm_buf.view_of(),
+                    mut dgram_buf
+                )
+                let _ = try std.sys.Net.send_to(ufd, udp_target, dgram_buf.view_of())
+            } else {
+                let copy_b = std.bytes.Bytes.with_capacity(adpcm_buf.len())
+                copy_b.push_bytes(adpcm_buf.view_of())
+                let _ = tcp_audio_sink.try_send(std.bytes.Bytes.into_vec(move copy_b))
+            }
+        }
+
+        let sleep_ms: i64 = if got_bytes > 0 { 5 } else { 10 }
+        if (try std.tasks.sleep(std.time.millis(sleep_ms))).is_err() {
+            break
+        }
+    }
+}
+
 /// 100% Pure-Blood Windows 2-thread pipelined capture + H.264 Media Foundation / Tile-Delta LZ4 streaming loop.
 priv fn win_tile_share_loop(
     fd: std.os.Fd,
     udp_opt: Option<std.os.Fd>,
     udp_target: std.sys.SocketAddr,
     udp_token: u64,
+    tcp_audio_ch: std.sync.Channel<Vec<u8>>,
     mut reader: protocol.ConnReader,
     mut tx: std.bytes.Bytes,
     quality: u8,
@@ -531,8 +608,10 @@ priv fn win_tile_share_loop(
 
     let ctrl_tx = std.bytes.Bytes.with_capacity(64)
     let udp_dgram = std.bytes.Bytes.with_capacity(protocol.UDP_MAX_DATAGRAM)
+    let audio_tx = std.bytes.Bytes.with_capacity(1200)
     let scaled_bgra = Vec.with_capacity<u8>(1280 * 720 * 4)
     let seq: u64 = 0
+    let tcp_audio_seq: u64 = 0
     let force_key = false
     let initial_target = cur_target.clone()
 
@@ -573,6 +652,26 @@ priv fn win_tile_share_loop(
             }
             if poll_info.need_keyframe {
                 force_key = true
+            }
+
+            // Drain any TCP-fallback audio packets produced by the WASAPI audio task.
+            loop {
+                match tcp_audio_ch.try_recv() {
+                    .Ok(adpcm_pkt) => {
+                        tcp_audio_seq += 1
+                        audio_tx.clear()
+                        protocol.encode_audio_raw(
+                            tcp_audio_seq,
+                            protocol.AUDIO_SAMPLE_RATE,
+                            protocol.AUDIO_CHANNELS,
+                            protocol.CODEC_AUDIO_ADPCM,
+                            adpcm_pkt,
+                            mut audio_tx
+                        )
+                        let _ = write_all_nb(fd, audio_tx, stop_flag)
+                    }
+                    .Err(_) => break
+                }
             }
 
             // Pull the freshest captured frame (drop older queued frame if 2 are buffered to keep 1-frame latency).
@@ -1307,16 +1406,29 @@ priv fn run_share_once(
     push_event(ev_sink, .ShareStarted { code: code.clone(), udp_active })
 
     let streamed = false
+    let tcp_audio_ch = std.sync.Channel.new<Vec<u8>>(8)
+    let tcp_audio_sink = tcp_audio_ch.sink()
+    let audio_stop = Shared.new_atomic<bool>(false)
     if std.os.target() is .Windows {
-        streamed = win_tile_share_loop(
-            fd, udp_fd_opt, udp_target, udp_token,
-            mut reader, mut tx, quality, target_fps, codec_mode, mut target, switch_ch,
-            ev_sink, recycle_ch, preview_flag, stop_flag
-        )
+        scope {
+            let audio_task = fork {
+                let af = audio_flag.share()
+                let as_flag = audio_stop.share()
+                let a_sink = tcp_audio_ch.sink()
+                defer std.sync.Sink.release(move a_sink)
+                defer Shared.release_atomic(move af)
+                defer Shared.release_atomic(move as_flag)
+                win_audio_capture_task(udp_fd_opt, udp_target, udp_token, a_sink, af, as_flag)
+            }
+            streamed = win_tile_share_loop(
+                fd, udp_fd_opt, udp_target, udp_token, tcp_audio_ch,
+                mut reader, mut tx, quality, target_fps, codec_mode, mut target, switch_ch,
+                ev_sink, recycle_ch, preview_flag, stop_flag
+            )
+            audio_stop.with({ a => a.store(true, .Release) })
+            std.tasks.Task.join_ok(move audio_task)
+        }
     } else {
-        let tcp_audio_ch = std.sync.Channel.new<Vec<u8>>(8)
-        let tcp_audio_sink = tcp_audio_ch.sink()
-        let audio_stop = Shared.new_atomic<bool>(false)
         scope {
             let audio_task = fork {
                 let af = audio_flag.share()
@@ -1335,10 +1447,10 @@ priv fn run_share_once(
             audio_stop.with({ a => a.store(true, .Release) })
             std.tasks.Task.join_ok(move audio_task)
         }
-        std.sync.Sink.release(move tcp_audio_sink)
-        std.sync.Channel.release(move tcp_audio_ch)
-        Shared.release_atomic(move audio_stop)
     }
+    std.sync.Sink.release(move tcp_audio_sink)
+    std.sync.Channel.release(move tcp_audio_ch)
+    Shared.release_atomic(move audio_stop)
 
     if streamed {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
@@ -1899,30 +2011,41 @@ pub fn run_worker(
     move audio_flag: Shared<Atomic<bool>>,
     move mute_flag: Shared<Atomic<bool>>,
     move stop_flag: Shared<Atomic<bool>>
-) needs { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, WinMf, WinCom, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, SdlAudio, WinUser, WinGdi, WinMm, WinKernel, WinMf, WinCom, WinHttp, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     defer std.sync.Sink.release(move ev_sink)
     defer Shared.release_atomic(move preview_flag)
     defer Shared.release_atomic(move audio_flag)
     defer Shared.release_atomic(move mute_flag)
     defer Shared.release_atomic(move stop_flag)
 
-    loop {
-        let cmd_res = try cmd_ch.recv()
-        let cmd = match move cmd_res {
-            .Ok(c) => c
-            .Err(_) => break
-        }
-        match move cmd {
-            .Shutdown => break
-            .StartShare { server_addr, password, preferred_code, quality, target_fps, codec_mode, target, disp } => {
-                stop_flag.with({ a => a.store(false, .Release) })
-                let cur_t = target
-                run_share_session(server_addr, password, preferred_code, quality, target_fps, codec_mode, mut cur_t, switch_ch, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
-            }
-            .StartWatch { server_addr, code } => {
-                stop_flag.with({ a => a.store(false, .Release) })
-                run_watch_session(server_addr, code, ev_sink, recycle_ch, mute_flag, stop_flag)
+    // One-shot silent background update check at startup (never blocks UI or streaming!).
+    scope {
+        let upd_task = fork {
+            if platform_check_latest_version() is .Some(latest) {
+                push_event(ev_sink, .UpdateAvailable { version: latest })
             }
         }
+
+        loop {
+            let cmd_res = try cmd_ch.recv()
+            let cmd = match move cmd_res {
+                .Ok(c) => c
+                .Err(_) => break
+            }
+            match move cmd {
+                .Shutdown => break
+                .StartShare { server_addr, password, preferred_code, quality, target_fps, codec_mode, target, disp } => {
+                    stop_flag.with({ a => a.store(false, .Release) })
+                    let cur_t = target
+                    run_share_session(server_addr, password, preferred_code, quality, target_fps, codec_mode, mut cur_t, switch_ch, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
+                }
+                .StartWatch { server_addr, code } => {
+                    stop_flag.with({ a => a.store(false, .Release) })
+                    run_watch_session(server_addr, code, ev_sink, recycle_ch, mute_flag, stop_flag)
+                }
+            }
+        }
+
+        std.tasks.Task.join_ok(move upd_task)
     }
 }

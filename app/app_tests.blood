@@ -290,11 +290,17 @@ test "Windows Media Foundation H.264 encode and decode round-trip (runs natively
     }
 }
 
-test "local config JSON round-trip preserves password and reusable code TTL" {
+test "local config JSON round-trip preserves password, preferences, and reusable code TTL" {
     let orig = LocalConfig {
         password: "s3nha\"com\\barra"
         last_code: "K7M4PX"
         last_code_expires_unix: 2_000_000_000
+        server: "share.otavio-delz.dev.br:7878"
+        quality: QUALITY_HIGH
+        target_fps: FPS_60
+        codec: "h264"
+        host_audio: false
+        has_prefs: true
     }
     let raw = serialize_local_config(orig)
     let back = parse_local_config(raw)
@@ -302,6 +308,35 @@ test "local config JSON round-trip preserves password and reusable code TTL" {
     assert back.active_reusable_code(1_999_999_000) == "K7M4PX"
     assert back.active_reusable_code(2_000_000_000) == ""
     assert back.active_reusable_code(2_000_000_500) == ""
+}
+
+test "release tag extraction and semver comparison detect newer versions accurately" {
+    assert extract_release_tag_from_location("Location: https://github.com/otaviodelz/share-blood/releases/tag/v0.1.8\r\n") == "0.1.8"
+    assert extract_release_tag_from_location("https://github.com/otaviodelz/share-blood/releases/tag/v1.2.0") == "1.2.0"
+    assert extract_release_tag_from_location("https://github.com/otaviodelz/share-blood") == ""
+
+    assert is_newer_semver("0.1.8", "0.1.7")
+    assert is_newer_semver("v0.2.0", "0.1.9")
+    assert is_newer_semver("1.0.0", "0.9.9")
+    assert !is_newer_semver("0.1.7", "0.1.7")
+    assert !is_newer_semver("0.1.6", "0.1.7")
+}
+
+test "Windows WASAPI loopback capturer COM initialization is safe on headless or desktop Windows" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { WinMf, WinCom } {
+                match WinAudioCapturer.open() {
+                    .Some(cap) => {
+                        let tmp = std.bytes.Bytes.with_capacity(4096)
+                        let _ = cap.read_pcm_into(mut tmp)
+                        cap.close()
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
 }
 
 test "format_live_duration formats MM:SS and H:MM:SS cleanly" {

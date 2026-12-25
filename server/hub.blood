@@ -5,6 +5,9 @@ pub const MAX_AUDIO_RING: u64 = 16
 pub const DEFAULT_MAX_ROOMS: u64 = 5
 pub const DEFAULT_MAX_VIEWERS: u32 = 20
 pub const HOST_RECONNECT_GRACE_NS: u64 = 30_000_000_000
+pub const AUTH_MAX_FAILURES: u64 = 5
+pub const AUTH_WINDOW_NS: u64 = 300_000_000_000
+pub const AUTH_LOCKOUT_NS: u64 = 300_000_000_000
 
 /// One pre-encoded wire packet inside an active GOP ring, zero-copy shared across viewers.
 pub linear struct GopPacket {
@@ -165,6 +168,9 @@ pub linear struct Hub {
     pub max_rooms: u64 = DEFAULT_MAX_ROOMS
     pub max_viewers_per_room: u32 = DEFAULT_MAX_VIEWERS
     total_rooms_created: u64 = 0
+    auth_fail_count: u64 = 0
+    auth_window_start_ns: u64 = 0
+    auth_locked_until_ns: u64 = 0
 }
 
 pub fn Hub.new_with_limits(max_rooms: u64, max_viewers_per_room: u32) -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
@@ -881,6 +887,33 @@ pub fn Hub.poll_viewer(hub: Hub, code: str, last_seq: u64) -> ViewerPoll {
         frame_packet: move pkt
         wait_flag: move wf
     }
+}
+
+/// Returns `true` while host password auth is temporarily locked due to repeated failures.
+pub fn Hub.is_auth_locked(hub: Hub, now_ns: u64) -> bool {
+    hub.auth_locked_until_ns > 0 && now_ns < hub.auth_locked_until_ns
+}
+
+/// Records one failed host password attempt inside the sliding window.
+/// Returns `true` if the failure triggered lockout (`AUTH_MAX_FAILURES` reached).
+pub fn Hub.record_auth_failure(mut hub: Hub, now_ns: u64) -> bool {
+    if hub.auth_window_start_ns == 0 || now_ns >= hub.auth_window_start_ns + AUTH_WINDOW_NS {
+        hub.auth_window_start_ns = now_ns
+        hub.auth_fail_count = 0
+    }
+    hub.auth_fail_count += 1
+    if hub.auth_fail_count >= AUTH_MAX_FAILURES {
+        hub.auth_locked_until_ns = now_ns + AUTH_LOCKOUT_NS
+        return true
+    }
+    false
+}
+
+/// Clears failed auth counters after a valid host authentication.
+pub fn Hub.record_auth_success(mut hub: Hub) {
+    hub.auth_fail_count = 0
+    hub.auth_window_start_ns = 0
+    hub.auth_locked_until_ns = 0
 }
 
 /// Number of currently tracked rooms.

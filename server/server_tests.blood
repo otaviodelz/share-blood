@@ -794,3 +794,28 @@ test "hub reuses preferred room code when free and tracks live elapsed uptime" {
         assert step2 is .Ready { msg: .LiveTime { elapsed_secs: 4231 }, .. }
     }
 }
+
+test "hub auth rate-limiter locks after 5 failures and resets after lockout or success" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        defer hub.close()
+        let t0: u64 = 1_000_000_000
+
+        assert !hub.is_auth_locked(t0)
+        for i in 0u64..4 {
+            assert !hub.record_auth_failure(t0 + i * 1_000_000_000)
+            assert !hub.is_auth_locked(t0 + i * 1_000_000_000)
+        }
+        // 5th failure triggers 5-minute lockout.
+        assert hub.record_auth_failure(t0 + 5_000_000_000)
+        assert hub.is_auth_locked(t0 + 6_000_000_000)
+        assert hub.is_auth_locked(t0 + 300_000_000_000)
+        // Lockout expires after 5 minutes.
+        assert !hub.is_auth_locked(t0 + 306_000_000_000)
+
+        // Successful auth clears counters.
+        assert !hub.record_auth_failure(t0 + 400_000_000_000)
+        hub.record_auth_success()
+        assert !hub.is_auth_locked(t0 + 401_000_000_000)
+    }
+}

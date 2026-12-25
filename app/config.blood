@@ -1,8 +1,10 @@
 namespace app
 
-// Local persistent user config (Linux: ~/.config/share-blood/config.json, Windows: %APPDATA%\ShareBlood\config.json).
-// Persists the last accepted host password and a reusable room code (valid for 2 hours).
+// Local persistent user config (Linux: ~/.config/share-blood/config.json, Windows: %APPDATA%\ShareBlood\config.json)
+// + version comparison helpers for silent background update checks.
 
+pub const APP_VERSION: str = "0.1.7"
+pub const GITHUB_LATEST_URL: str = "https://github.com/otaviodelz/share-blood/releases/latest"
 pub const CODE_REUSE_TTL_SECS: i64 = 7200
 
 @derive(Eq)
@@ -10,6 +12,12 @@ pub struct LocalConfig {
     pub password: str = ""
     pub last_code: str = ""
     pub last_code_expires_unix: i64 = 0
+    pub server: str = ""
+    pub quality: u8 = QUALITY_BALANCED
+    pub target_fps: u8 = FPS_60
+    pub codec: str = ""
+    pub host_audio: bool = true
+    pub has_prefs: bool = false
 }
 
 pub fn LocalConfig.empty() -> LocalConfig {
@@ -28,6 +36,23 @@ pub fn LocalConfig.active_reusable_code(cfg: LocalConfig, now_unix: i64) -> str 
     match (try protocol.normalize_code(cfg.last_code)).ok() {
         .Some(c) => c
         .None => ""
+    }
+}
+
+pub fn codec_to_config_str(mode: CodecMode) -> str {
+    match mode {
+        .H264Gpu => "h264"
+        .BloodLz4 => "lz4"
+    }
+}
+
+pub fn codec_from_config_str(s: str) -> Option<CodecMode> {
+    if s == "h264" {
+        .Some(.H264Gpu)
+    } else if s == "lz4" {
+        .Some(.BloodLz4)
+    } else {
+        .None
     }
 }
 
@@ -76,7 +101,7 @@ priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
 
 /// Serializes `LocalConfig` as clean UTF-8 JSON.
 pub fn serialize_local_config(cfg: LocalConfig) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(192)
+    let out = std.bytes.Bytes.with_capacity(320)
     out.push_str("{\n  \"password\": ")
     push_json_escaped(mut out, cfg.password)
     out.push_str(",\n  \"last_code\": ")
@@ -87,6 +112,18 @@ pub fn serialize_local_config(cfg: LocalConfig) -> Vec<u8> {
     } else {
         out.push_u64(cfg.last_code_expires_unix.to_u64())
     }
+    out.push_str(",\n  \"server\": ")
+    push_json_escaped(mut out, cfg.server)
+    out.push_str(",\n  \"quality\": ")
+    out.push_u64(cfg.quality.to_u64())
+    out.push_str(",\n  \"target_fps\": ")
+    out.push_u64(cfg.target_fps.to_u64())
+    out.push_str(",\n  \"codec\": ")
+    push_json_escaped(mut out, cfg.codec)
+    out.push_str(",\n  \"host_audio\": ")
+    out.push_str(if cfg.host_audio { "true" } else { "false" })
+    out.push_str(",\n  \"has_prefs\": ")
+    out.push_str(if cfg.has_prefs { "true" } else { "false" })
     out.push_str("\n}\n")
     std.bytes.Bytes.into_vec(move out)
 }
@@ -97,7 +134,18 @@ pub fn parse_local_config(raw: [u8]) -> LocalConfig {
     let password = (try cur.str_or("password", "")).ok() ?? ""
     let last_code = (try cur.str_or("last_code", "")).ok() ?? ""
     let last_code_expires_unix = (try cur.i64_or("last_code_expires_unix", 0)).ok() ?? 0
-    LocalConfig { password, last_code, last_code_expires_unix }
+    let server = (try cur.str_or("server", "")).ok() ?? ""
+    let q_raw = (try cur.i64_or("quality", QUALITY_BALANCED.to_i64())).ok() ?? QUALITY_BALANCED.to_i64()
+    let quality: u8 = if q_raw >= 0 && q_raw <= QUALITY_NATIVE.to_i64() { q_raw.to_u8() } else { QUALITY_BALANCED }
+    let fps_raw = (try cur.i64_or("target_fps", FPS_60.to_i64())).ok() ?? FPS_60.to_i64()
+    let target_fps: u8 = if fps_raw <= 30 { FPS_30 } else { FPS_60 }
+    let codec = (try cur.str_or("codec", "")).ok() ?? ""
+    let host_audio = (try cur.bool_or("host_audio", true)).ok() ?? true
+    let has_prefs = (try cur.bool_or("has_prefs", false)).ok() ?? false
+    LocalConfig {
+        password, last_code, last_code_expires_unix,
+        server, quality, target_fps, codec, host_audio, has_prefs
+    }
 }
 
 /// Loads saved local config from disk (returns empty defaults if file doesn't exist yet).
@@ -132,4 +180,57 @@ pub fn save_local_config(cfg: LocalConfig) needs { std.sys.Env, std.sys.Fs } {
             let _ = try std.sys.Fs.write(path, bytes)
         }
     }
+}
+
+/// Extracts `"0.1.8"` from a GitHub redirect `Location` URL like `.../releases/tag/v0.1.8`.
+pub fn extract_release_tag_from_location(location: str) -> str {
+    let marker = "/releases/tag/"
+    let idx_opt = (try location.find(marker)).ok()
+    let .Some(idx) = idx_opt else {
+        return ""
+    }
+    let raw_v: view str = location[(idx + marker.len())..]
+    let trimmed = raw_v.trim()
+    let end: u64 = trimmed.len()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\r' || c == '\n' {
+            end = i
+            break
+        }
+    }
+    let tag_v: view str = trimmed[..end]
+    if tag_v.starts_with("v") || tag_v.starts_with("V") {
+        let rest: view str = tag_v[1..]
+        rest.to_owned()
+    } else {
+        tag_v.to_owned()
+    }
+}
+
+priv fn parse_semver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    let clean: str = if s.starts_with("v") || s.starts_with("V") {
+        let rest: view str = s[1..]
+        rest.to_owned()
+    } else {
+        s.clone()
+    }
+    let parts = clean.split(".")
+    if parts.len() < 3 {
+        return .None
+    }
+    let maj = (try std.num.parse_u64(parts[0])).ok()?
+    let min = (try std.num.parse_u64(parts[1])).ok()?
+    let pat = (try std.num.parse_u64(parts[2])).ok()?
+    .Some((maj, min, pat))
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` (e.g. `"0.1.8"` > `"0.1.7"`).
+pub fn is_newer_semver(candidate: str, current: str) -> bool {
+    let .Some((c0, c1, c2)) = parse_semver_triple(candidate) else { return false }
+    let .Some((a0, a1, a2)) = parse_semver_triple(current) else { return false }
+    if c0 != a0 { return c0 > a0 }
+    if c1 != a1 { return c1 > a1 }
+    c2 > a2
 }

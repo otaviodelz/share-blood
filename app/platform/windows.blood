@@ -306,6 +306,30 @@ pub shareable extern service WinKernel {
     fn copy_mem_to_raw(dst: u64, @ptr src: [u8], len: std.ffi.CSize) = "RtlMoveMemory"
 }
 
+priv const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0
+priv const WINHTTP_FLAG_SECURE: u32 = 0x00800000
+priv const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63
+priv const WINHTTP_DISABLE_REDIRECTS: u32 = 2
+priv const WINHTTP_QUERY_LOCATION: u32 = 33
+
+@target(os: "windows")
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn open_request(conn: u64, @ptr verb: [u16], @ptr path: [u16], ver: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn set_timeouts(req: u64, resolve: i32, connect: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts"
+    fn set_option_u32(req: u64, option: u32, mut val: u32, val_len: u32) -> i32 = "WinHttpSetOption"
+    fn send_request(req: u64, hdrs: u64, hdr_len: u32, opt: u64, opt_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest"
+    fn receive_response(req: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query_headers(req: u64, info_level: u32, name: u64, @ptr mut buf: [u16], mut buf_len: u32, idx: u64) -> i32 = "WinHttpQueryHeaders"
+    fn close_handle(h: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+@target(os: "windows")
+pub shareable extern service WinShell {
+    fn shell_execute_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show_cmd: i32) -> u64 = "ShellExecuteW"
+}
+
 priv const WAVE_MAPPER: u32 = 0xffffffff
 priv const WAVE_FORMAT_PCM: u16 = 1
 priv const WHDR_DONE: u32 = 0x00000001
@@ -1401,4 +1425,55 @@ pub fn WinCapturer.capture(
     }
     WinMf.copy_from_raw(mut bgra_out, cap.bits_ptr, std.ffi.CSize.from_u64(byte_len))
     .Some((dst_w_u, dst_h_u))
+}
+
+/// Checks GitHub's `/releases/latest` 302 redirect via native `winhttp.dll` (zero console flash, zero API rate limit).
+pub fn win_check_latest_release_tag() -> str needs { WinHttp } {
+    let agent = utf8_to_utf16_nul("ShareBlood")
+    let h_sess = WinHttp.open(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0)
+    if h_sess == 0 {
+        return ""
+    }
+    defer { let _ = WinHttp.close_handle(h_sess) }
+
+    let host = utf8_to_utf16_nul("github.com")
+    let h_conn = WinHttp.connect(h_sess, host, 443, 0)
+    if h_conn == 0 {
+        return ""
+    }
+    defer { let _ = WinHttp.close_handle(h_conn) }
+
+    let verb = utf8_to_utf16_nul("HEAD")
+    let path = utf8_to_utf16_nul("/otaviodelz/share-blood/releases/latest")
+    let h_req = WinHttp.open_request(h_conn, verb, path, 0, 0, 0, WINHTTP_FLAG_SECURE)
+    if h_req == 0 {
+        return ""
+    }
+    defer { let _ = WinHttp.close_handle(h_req) }
+
+    let _ = WinHttp.set_timeouts(h_req, 3000, 3000, 3000, 3000)
+    let no_redir = WINHTTP_DISABLE_REDIRECTS
+    let _ = WinHttp.set_option_u32(h_req, WINHTTP_OPTION_DISABLE_FEATURE, mut no_redir, 4)
+
+    if WinHttp.send_request(h_req, 0, 0, 0, 0, 0, 0) == 0 {
+        return ""
+    }
+    if WinHttp.receive_response(h_req, 0) == 0 {
+        return ""
+    }
+
+    let loc_buf: [u16; 512] = [0; 512]
+    let loc_bytes: u32 = 1024
+    if WinHttp.query_headers(h_req, WINHTTP_QUERY_LOCATION, 0, mut loc_buf, mut loc_bytes, 0) == 0 {
+        return ""
+    }
+    let units = (loc_bytes / 2).to_u64()
+    let loc = utf16_to_utf8(loc_buf, units)
+    extract_release_tag_from_location(loc)
+}
+
+pub fn win_open_url(url: str) needs { WinShell } {
+    let op = utf8_to_utf16_nul("open")
+    let w_url = utf8_to_utf16_nul(url)
+    let _ = WinShell.shell_execute_w(0, op, w_url, 0, 0, SW_SHOW)
 }

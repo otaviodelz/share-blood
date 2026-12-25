@@ -1894,3 +1894,46 @@ pub fn decode_jpeg_frame(jpeg_bytes: [u8], mut rgba_out: Vec<u8>) -> (u32, u32) 
     rgba_out.clear()
     image.decode_jpeg_into(jpeg_bytes, image.Caps.default(), image.JpegOptions {}, mut rgba_out)?
 }
+
+/// Checks GitHub's `/releases/latest` 302 redirect header via `curl -sI` (zero GitHub API rate limit).
+pub fn linux_check_latest_release_tag() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: ["-sI", "--max-time", "4", GITHUB_LATEST_URL]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 5_000_000_000
+    }
+    let out_res = try std.sys.run_bytes(cmd, 16384)
+    let out = match move out_res {
+        .Ok(o) => o
+        .Err(_) => return ""
+    }
+    if out.stdout.is_empty() {
+        return ""
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("location:") || t.starts_with("Location:") {
+            let tag = extract_release_tag_from_location(t)
+            if !tag.is_empty() {
+                return tag
+            }
+        }
+    }
+    ""
+}
+
+pub fn linux_open_url(url: str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "xdg-open"
+        args: [url.clone()]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 2_000_000_000
+    }
+    let _ = try std.sys.Process.run_status(cmd)
+}

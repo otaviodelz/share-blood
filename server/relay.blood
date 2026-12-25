@@ -588,6 +588,41 @@ priv fn handle_viewer_session(
     }
 }
 
+priv fn verify_host_password_or_reject(
+    fd: std.os.Fd,
+    hub: view Shared<Mutex<Hub>>,
+    expected: str,
+    provided: str,
+    mut scratch: std.bytes.Bytes
+) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if expected.is_empty() {
+        return true
+    }
+    let now_ns = std.sys.Clock.now()
+    let locked = Shared.with_mutex(hub) { mut h =>
+        h.is_auth_locked(now_ns)
+    }
+    if locked {
+        send_error(fd, protocol.ERR_UNAUTHORIZED, "Muitas tentativas incorretas; aguarde 5 minutos", mut scratch)
+        return false
+    }
+    if !protocol.constant_time_eq(provided, expected) {
+        let now_locked = Shared.with_mutex(hub) { mut h =>
+            h.record_auth_failure(now_ns)
+        }
+        if now_locked {
+            send_error(fd, protocol.ERR_UNAUTHORIZED, "Muitas tentativas incorretas; bloqueado por 5 minutos", mut scratch)
+        } else {
+            send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+        }
+        return false
+    }
+    Shared.with_mutex(hub) { mut h =>
+        h.record_auth_success()
+    }
+    true
+}
+
 priv fn handle_client(
     move fd: std.os.Fd,
     hub: view Shared<Mutex<Hub>>,
@@ -610,22 +645,19 @@ priv fn handle_client(
             handle_host_session(fd, mut reader, hub, .None, .None, cfg.udp_port, .None, cfg.verbose)
         }
         .HelloHostAuth { password } => {
-            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
-                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+            if !verify_host_password_or_reject(fd, hub, cfg.host_password, password, mut scratch) {
                 return
             }
             handle_host_session(fd, mut reader, hub, .None, .None, cfg.udp_port, .None, cfg.verbose)
         }
         .HelloHostWithCode { code, password } => {
-            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
-                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+            if !verify_host_password_or_reject(fd, hub, cfg.host_password, password, mut scratch) {
                 return
             }
             handle_host_session(fd, mut reader, hub, .None, .Some(code), cfg.udp_port, .None, cfg.verbose)
         }
         .ReconnectHost { code, password } => {
-            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
-                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+            if !verify_host_password_or_reject(fd, hub, cfg.host_password, password, mut scratch) {
                 return
             }
             handle_host_session(fd, mut reader, hub, .Some(code), .None, cfg.udp_port, .None, cfg.verbose)

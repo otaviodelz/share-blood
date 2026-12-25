@@ -67,9 +67,25 @@ jobs:
           pwsh -File install.ps1 -Version latest
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      - name: Check, test, and build standalone Windows executables (zero third-party DLLs)
+      - name: Stamp APP_VERSION and build standalone Windows executables (zero third-party DLLs)
         shell: pwsh
         run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $verBase = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $lastTag = (git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($lastTag)) {
+              $verBase = "0.1.0"
+            } else {
+              $parts = $lastTag.TrimStart('v').Split('.')
+              $verBase = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+            }
+          }
+          $cfg = Get-Content app/config.blood -Raw
+          $cfg = $cfg -replace 'pub const APP_VERSION: str = "[^"]+"', ('pub const APP_VERSION: str = "' + $verBase + '"')
+          Set-Content -Path app/config.blood -Value $cfg -NoNewline
+          Write-Host "Stamped APP_VERSION = $verBase"
+
           blood pkg fetch
           if ($LASTEXITCODE -ne 0) {
             blood pkg update
