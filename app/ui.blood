@@ -55,7 +55,7 @@ pub struct AppState {
     pub status_is_error: bool = false
     pub copied_until_ns: u64 = 0
     pub link_copied_until_ns: u64 = 0
-    pub web_base_url: str = "https://share.otavio-delz.dev.br"
+    pub web_url_override: str = ""
     pub fullscreen: bool = false
     pub host_preview: bool = false
     pub host_audio: bool = true
@@ -86,6 +86,18 @@ pub fn AppState.new(server_addr: str) -> AppState {
     AppState {
         server_input: server_addr.clone()
         codec_mode: platform_default_codec()
+    }
+}
+
+/// Resolves the shareable web viewer base URL dynamically from the current server address.
+pub fn effective_web_base_url(s: AppState) -> str {
+    if !s.web_url_override.is_empty() {
+        return s.web_url_override.clone()
+    }
+    if s.server_input.starts_with("127.0.0.1") || s.server_input.starts_with("localhost") {
+        "http://127.0.0.1:7879"
+    } else {
+        "https://share.otavio-delz.dev.br"
     }
 }
 
@@ -549,7 +561,7 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                     lay.password_box,
                     "senha",
                     masked,
-                    "(opcional)",
+                    "senha do servidor",
                     s.focus is .Password
                 )
             }
@@ -749,7 +761,7 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
 
                 let stat_line = "${s.tex_w}x${s.tex_h}  ·  $fps_lbl  ·  ${s.last_payload_kb} kb/quadro  ·  $viewers_lbl"
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 114.0, stat_line, COL_BLOOD_BRIGHT)
-                let share_link = "${s.web_base_url}/watch/$big_code"
+                let share_link = "${effective_web_base_url(s)}/watch/$big_code"
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 140.0, "web: $share_link", COL_MUTED)
             }
         }

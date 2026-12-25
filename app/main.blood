@@ -37,10 +37,12 @@ priv fn parse_codec_arg(raw: str) -> CodecMode {
     }
 }
 
-priv fn parse_app_cli(args: Vec<str>) -> AppCli {
-    let server_addr = protocol.DEFAULT_ADDR
+priv const DEFAULT_REMOTE_SERVER: str = "163.176.179.101:7878"
+
+priv fn parse_app_cli(args: Vec<str>, default_server: str, default_web_url: str) -> AppCli {
+    let server_addr = default_server.clone()
     let password = ""
-    let web_url = ""
+    let web_url = default_web_url.clone()
     let auto_share = false
     let auto_portal = false
     let auto_watch = ""
@@ -429,7 +431,7 @@ priv fn handle_click(
                 }
             } else if rect_contains(lay.copy_link_btn, px, py) {
                 let pretty = protocol.format_code(state.active_code)
-                let url = "${state.web_base_url}/watch/$pretty"
+                let url = "${effective_web_base_url(state)}/watch/$pretty"
                 if pw.clipboard_set(url) {
                     state.link_copied_until_ns = now_ns + 2_000_000_000
                 }
@@ -483,11 +485,7 @@ priv fn run_ui_loop(
 
     let state = AppState.new(cli.server_addr)
     state.password_input = cli.password.clone()
-    if !cli.web_url.is_empty() {
-        state.web_base_url = cli.web_url.clone()
-    } else if cli.server_addr.starts_with("127.0.0.1") || cli.server_addr.starts_with("localhost") {
-        state.web_base_url = "http://127.0.0.1:7879"
-    }
+    state.web_url_override = cli.web_url.clone()
     state.quality = cli.quality
     state.target_fps = cli.target_fps
     state.codec_mode = cli.codec_mode
@@ -658,10 +656,12 @@ priv fn run_ui_loop(
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     std.sys.Process.ignore_sigpipe()
-    let cli = parse_app_cli(std.os.args())
+    let default_server = std.sys.Env.var("SB_SERVER") ?? DEFAULT_REMOTE_SERVER
+    let default_web = std.sys.Env.var("SB_WEB_URL") ?? ""
+    let cli = parse_app_cli(std.os.args(), default_server, default_web)
     if cli.show_help {
         let _ = std.sys.Stdio.write_out_or_broken_pipe(
-            "ShareBlood Desktop App (Linux + Windows)\nUso: app [--server HOST:PORTA] [--password SENHA] [--quality rapida|media|alta|nativa] [--fps 30|60] [--codec lz4|h264] [--share | --portal | --watch CODIGO]\n"
+            "ShareBlood Desktop App (Linux + Windows)\nUso: app [--server HOST:PORTA] [--web-url URL] [--password SENHA] [--quality rapida|media|alta|nativa] [--fps 30|60] [--codec lz4|h264] [--share | --portal | --watch CODIGO]\n"
         ) catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
