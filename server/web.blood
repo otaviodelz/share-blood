@@ -486,7 +486,7 @@ priv fn handle_ws_viewer_session(
     ws_key: str,
     hub: view Shared<Mutex<Hub>>,
     verbose: bool
-) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let accept = ws_accept_key(ws_key)
     let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
     if (try std.sys.Net.send(fd, std.bytes.of_str(hs))).is_err() {
@@ -546,6 +546,16 @@ priv fn handle_ws_viewer_session(
 
     wire_buf.clear()
     protocol.encode(.Joined { code: code.clone(), viewers: initial_viewers }, mut wire_buf)
+    if !ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr) {
+        return
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let elapsed_secs = Shared.with_mutex(hub) { mut h =>
+        h.room_elapsed_secs(code, now_ns)
+    }
+    wire_buf.clear()
+    protocol.encode(.LiveTime { elapsed_secs }, mut wire_buf)
     if !ws_send_frame_nb(fd, 0x02, wire_buf.view_of(), mut ws_hdr) {
         return
     }
@@ -783,6 +793,7 @@ pub fn render_web_watch_page(raw_code: str) -> str {
     out.push_str("<span class=\"pill pill-muted\" id=\"st-pill\">CONECTANDO</span>")
     out.push_str("<strong style=\"letter-spacing:0.08em\">$esc_pretty</strong></div>")
     out.push_str("<div class=\"stats\">")
+    out.push_str("<span id=\"st-uptime\" style=\"color:var(--text);font-weight:700\">00:00</span>")
     out.push_str("<span id=\"st-res\">--x--</span>")
     out.push_str("<span id=\"st-fps\" style=\"color:var(--crimson);font-weight:700\">0 fps</span>")
     out.push_str("<span id=\"st-codec\">--</span>")
@@ -819,6 +830,7 @@ pub fn render_web_watch_page(raw_code: str) -> str {
   var ovMsg = document.getElementById('ov-msg');
   var ovRetry = document.getElementById('ov-retry');
   var stPill = document.getElementById('st-pill');
+  var stUptime = document.getElementById('st-uptime');
   var stRes = document.getElementById('st-res');
   var stFps = document.getElementById('st-fps');
   var stCodec = document.getElementById('st-codec');
@@ -1102,9 +1114,24 @@ pub fn render_web_watch_page(raw_code: str) -> str {
 
   // --- WebSocket Wire Client ---
   var ws = null, frameCount = 0, imgBusy = false, reconnectTimer = null;
+  var liveStartMs = 0, liveActive = false;
+  function formatUptime(secs) {
+    if (secs < 0) secs = 0;
+    var h = Math.floor(secs / 3600);
+    var m = Math.floor((secs % 3600) / 60);
+    var s = secs % 60;
+    var mm = (m < 10 ? '0' : '') + m;
+    var ss = (s < 10 ? '0' : '') + s;
+    return h > 0 ? (h + ':' + mm + ':' + ss) : (mm + ':' + ss);
+  }
+  function refreshUptime() {
+    if (!stUptime || !liveActive || liveStartMs <= 0) return;
+    stUptime.textContent = formatUptime(Math.floor((Date.now() - liveStartMs) / 1000));
+  }
   setInterval(function(){
     stFps.textContent = frameCount + ' fps';
     frameCount = 0;
+    refreshUptime();
   }, 1000);
 
   function setStatus(label, ok) {
@@ -1124,17 +1151,29 @@ pub fn render_web_watch_page(raw_code: str) -> str {
       var viewers = dv.getUint32(8, false);
       stViewers.textContent = viewers + ' online';
       setStatus('AO VIVO', true);
+      if (!liveActive) {
+        liveActive = true;
+        liveStartMs = Date.now();
+        refreshUptime();
+      }
       ovTitle.textContent = 'Conectado!';
       ovMsg.textContent = 'Aguardando primeiro quadro...';
+    } else if (tag === 17 && plen >= 8) { // TAG_LIVE_TIME
+      var elapsed = dv.getUint32(8, false) * 4294967296 + dv.getUint32(12, false);
+      liveStartMs = Date.now() - (elapsed * 1000);
+      liveActive = true;
+      refreshUptime();
     } else if (tag === 6) { // TAG_VIEWER_COUNT
       stViewers.textContent = dv.getUint32(8, false) + ' online';
     } else if (tag === 7) { // TAG_STOP_SHARE
+      liveActive = false;
       setStatus('ENCERRADA', false);
       ovTitle.textContent = 'Transmissao encerrada';
       ovMsg.textContent = 'O apresentador parou o compartilhamento.';
       ovRetry.style.display = 'inline-block';
       overlay.classList.remove('hidden');
     } else if (tag === 8) { // TAG_ERROR
+      liveActive = false;
       var msg = new TextDecoder().decode(u8.subarray(9, 8 + plen));
       setStatus('ERRO', false);
       ovTitle.textContent = msg || 'Sala indisponivel';
@@ -1216,7 +1255,7 @@ priv fn handle_web_client(
     move fd: std.os.Fd,
     hub: view Shared<Mutex<Hub>>,
     verbose: bool
-) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
 
     let .Some(req) = read_web_request(fd) else {
@@ -1256,7 +1295,7 @@ priv fn web_worker_loop(
     ch: view std.sync.Channel<std.os.Fd>,
     move hub: Shared<Mutex<Hub>>,
     verbose: bool
-) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
     loop {
         let next = try ch.recv()
@@ -1272,7 +1311,7 @@ pub fn serve_web_listener(
     http_listener: std.os.Fd,
     move hub: Shared<Mutex<Hub>>,
     verbose: bool
-) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move hub) { move h => h.close() }
 
     let ch = std.sync.Channel.new<std.os.Fd>(WEB_WS_WORKERS * 2)

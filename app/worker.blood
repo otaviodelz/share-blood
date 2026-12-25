@@ -8,6 +8,7 @@ pub enum WorkerCmd {
     StartShare {
         server_addr: str
         password: str
+        preferred_code: str
         quality: u8
         target_fps: u8
         codec_mode: CodecMode
@@ -23,6 +24,7 @@ pub enum WorkerEvent {
     ShareStarted { code: str, udp_active: bool }
     SourceSwitched { label: str }
     WatchJoined { code: str, viewers: u32, udp_active: bool }
+    LiveTimeSynced { elapsed_secs: u64 }
     ViewerCountUpdated { count: u32 }
     FrameSent { seq: u64, width: u32, height: u32, payload_bytes: u64 }
     FrameReady { seq: u64, width: u32, height: u32, payload_bytes: u64, format: FrameFormat, data: Vec<u8> }
@@ -1079,6 +1081,7 @@ priv fn run_share_once(
     addr: std.sys.SocketAddr,
     server_addr: str,
     password: str,
+    preferred_code: str,
     reconnect_code: str,
     quality: u8,
     target_fps: u8,
@@ -1110,6 +1113,8 @@ priv fn run_share_once(
 
     let hello_msg: protocol.Message = if !reconnect_code.is_empty() {
         .ReconnectHost { code: reconnect_code.clone(), password: password.clone() }
+    } else if !preferred_code.is_empty() {
+        .HelloHostWithCode { code: preferred_code.clone(), password: password.clone() }
     } else if password.is_empty() {
         .HelloHost
     } else {
@@ -1253,6 +1258,7 @@ priv fn run_share_once(
 priv fn run_share_session(
     server_addr: str,
     password: str,
+    preferred_code: str,
     quality: u8,
     target_fps: u8,
     codec_mode: CodecMode,
@@ -1279,7 +1285,7 @@ priv fn run_share_session(
     let attempt: u64 = 0
     loop {
         let res = run_share_once(
-            addr, server_addr, password, reconnect_code,
+            addr, server_addr, password, preferred_code, reconnect_code,
             quality, target_fps, codec_mode, mut target, switch_ch, disp.clone(),
             ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag
         )
@@ -1393,6 +1399,11 @@ priv fn run_watch_once(
 
     let udp_active = udp_fd_opt.is_some()
     push_event(ev_sink, .WatchJoined { code: joined_code, viewers: initial_viewers, udp_active })
+
+    // Query exact server-side live uptime (silently ignored on legacy servers, answered immediately on v0.1.5+).
+    tx.clear()
+    protocol.encode(.LiveTime { elapsed_secs: 0 }, mut tx)
+    let _ = write_all_nb(fd, tx, stop_flag)
 
     platform_timer_high_res_begin()
     defer platform_timer_high_res_end()
@@ -1542,6 +1553,9 @@ priv fn run_watch_once(
                 }
                 .Some(.Some(.ViewerCount { count })) => {
                     push_event(ev_sink, .ViewerCountUpdated { count })
+                }
+                .Some(.Some(.LiveTime { elapsed_secs })) => {
+                    push_event(ev_sink, .LiveTimeSynced { elapsed_secs })
                 }
                 .Some(.Some(.Ping { nonce })) => {
                     tx.clear()
@@ -1767,10 +1781,10 @@ pub fn run_worker(
         }
         match move cmd {
             .Shutdown => break
-            .StartShare { server_addr, password, quality, target_fps, codec_mode, target, disp } => {
+            .StartShare { server_addr, password, preferred_code, quality, target_fps, codec_mode, target, disp } => {
                 stop_flag.with({ a => a.store(false, .Release) })
                 let cur_t = target
-                run_share_session(server_addr, password, quality, target_fps, codec_mode, mut cur_t, switch_ch, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
+                run_share_session(server_addr, password, preferred_code, quality, target_fps, codec_mode, mut cur_t, switch_ch, disp, ev_sink, recycle_ch, preview_flag, audio_flag, stop_flag)
             }
             .StartWatch { server_addr, code } => {
                 stop_flag.with({ a => a.store(false, .Release) })

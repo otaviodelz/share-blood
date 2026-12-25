@@ -763,3 +763,34 @@ test "hub suppresses orphaned H.264 deltas after UDP frame loss until next clean
         }
     }
 }
+
+test "hub reuses preferred room code when free and tracks live elapsed uptime" {
+    provide { std.sys.Random.Live } {
+        let hub = Hub.new()?
+        defer hub.close()
+
+        let t0: u64 = 10_000_000_000
+        let .Some((c1, _)) = hub.create_room_with_preferred("K7M-4PX", t0)? else { assert false; return }
+        assert c1 == "K7M4PX"
+        assert hub.room_elapsed_secs(c1, t0 + 125_000_000_000) == 125
+
+        // While K7M4PX is occupied, a second host asking for the same code gets a fresh unique code.
+        let .Some((c2, _)) = hub.create_room_with_preferred("K7M-4PX", t0)? else { assert false; return }
+        assert c2 != "K7M4PX" && c2.len() == 6
+
+        // Once the first room closes, K7M4PX can be reused cleanly!
+        hub.close_room(c1)
+        let .Some((c3, _)) = hub.create_room_with_preferred("K7M4PX", t0 + 200_000_000_000)? else { assert false; return }
+        assert c3 == "K7M4PX"
+        assert hub.room_elapsed_secs(c3, t0 + 207_500_000_000) == 7
+
+        // Wire round-trip check for HelloHostWithCode and LiveTime.
+        let b1 = protocol.encode_bytes(.HelloHostWithCode { code: "K7M4PX", password: "secret" })
+        let step1 = protocol.try_decode(b1.view_of())?
+        assert step1 is .Ready { msg: .HelloHostWithCode { code: "K7M4PX", password: "secret" }, .. }
+
+        let b2 = protocol.encode_bytes(.LiveTime { elapsed_secs: 4231 })
+        let step2 = protocol.try_decode(b2.view_of())?
+        assert step2 is .Ready { msg: .LiveTime { elapsed_secs: 4231 }, .. }
+    }
+}

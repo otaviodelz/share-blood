@@ -289,3 +289,26 @@ test "Windows Media Foundation H.264 encode and decode round-trip (runs natively
         }
     }
 }
+
+test "local config JSON round-trip preserves password and reusable code TTL" {
+    let orig = LocalConfig {
+        password: "s3nha\"com\\barra"
+        last_code: "K7M4PX"
+        last_code_expires_unix: 2_000_000_000
+    }
+    let raw = serialize_local_config(orig)
+    let back = parse_local_config(raw)
+    assert back == orig
+    assert back.active_reusable_code(1_999_999_000) == "K7M4PX"
+    assert back.active_reusable_code(2_000_000_000) == ""
+    assert back.active_reusable_code(2_000_000_500) == ""
+}
+
+test "format_live_duration formats MM:SS and H:MM:SS cleanly" {
+    assert format_live_duration(0) == "00:00"
+    assert format_live_duration(5) == "00:05"
+    assert format_live_duration(272) == "04:32"
+    assert format_live_duration(3599) == "59:59"
+    assert format_live_duration(3600) == "1:00:00"
+    assert format_live_duration(3909) == "1:05:09"
+}

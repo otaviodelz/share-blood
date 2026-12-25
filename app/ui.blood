@@ -45,6 +45,9 @@ pub struct AppState {
     pub password_input: str = ""
     pub code_input: str = ""
     pub active_code: str = ""
+    pub saved_code: str = ""
+    pub saved_code_expires_unix: i64 = 0
+    pub live_started_ns: u64 = 0
     pub udp_active: bool = false
     pub active_source_label: str = "tela inteira"
     pub quality: u8 = QUALITY_BALANCED
@@ -148,6 +151,7 @@ pub struct Layout {
     pub codec_lz4: Rect
     pub codec_h264: Rect
     pub primary_btn: Rect
+    pub new_code_btn: Rect
     pub copy_btn: Rect
     pub copy_link_btn: Rect
     pub switch_src_btn: Rect
@@ -221,6 +225,7 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
 
     let primary_y = fps_y + 72.0
     let primary_btn = Rect { x: col_x, y: primary_y, w: 286.0, h: 42.0 }
+    let new_code_btn = Rect { x: col_x + 482.0, y: primary_y + 7.0, w: 112.0, h: 28.0 }
 
     let top_h: f32 = 58.0
     let copy_btn = if mode is .Sharing {
@@ -292,7 +297,7 @@ pub fn compute_layout(w: f32, h: f32, mode: AppMode, source_tab: SourceTab) -> L
         src_screen, src_window, src_portal, win_refresh, win_list_box,
         q_fast, q_bal, q_high, q_native,
         fps_30, fps_60, codec_lz4, codec_h264,
-        primary_btn, copy_btn, copy_link_btn, switch_src_btn, audio_btn, preview_btn, stop_btn, fullscreen_btn, video_area,
+        primary_btn, new_code_btn, copy_btn, copy_link_btn, switch_src_btn, audio_btn, preview_btn, stop_btn, fullscreen_btn, video_area,
         picker_panel, picker_screen_btn, picker_portal_btn, picker_refresh_btn, picker_close_btn, picker_list_box
     }
 }
@@ -507,6 +512,37 @@ priv fn format_fps(fps_tenths: u64) -> str {
     "$whole.$frac fps"
 }
 
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    let d1 = ((v / 10) % 10).to_u8() + '0'
+    let d2 = (v % 10).to_u8() + '0'
+    out.push_byte(d1)
+    out.push_byte(d2)
+}
+
+/// Formats elapsed live seconds as `MM:SS` (under 1 hour) or `H:MM:SS` (1 hour+).
+pub fn format_live_duration(total_secs: u64) -> str {
+    let hours = total_secs / 3600
+    let mins = (total_secs % 3600) / 60
+    let secs = total_secs % 60
+    let out = std.bytes.Bytes.with_capacity(12)
+    if hours > 0 {
+        out.push_u64(hours)
+        out.push_byte(':')
+    }
+    push_two_digits(mut out, mins)
+    out.push_byte(':')
+    push_two_digits(mut out, secs)
+    out.into_str_lossy()
+}
+
+priv fn live_elapsed_secs(s: AppState, now_ns: u64) -> u64 {
+    if s.live_started_ns == 0 || now_ns < s.live_started_ns {
+        0
+    } else {
+        (now_ns - s.live_started_ns) / 1_000_000_000
+    }
+}
+
 priv fn draw_video_viewport(mut pw: PlatformWindow, area: Rect, s: AppState, empty_msg: str) needs { Sdl, WinUser, WinGdi } {
     pw.draw_panel(area, COL_VIDEO_BG, COL_HAIRLINE)
     if s.has_frame && s.tex_w > 0 && s.tex_h > 0 {
@@ -669,6 +705,11 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 pw.draw_text(.MonoSm, lay.fps_30.x + bar_w + 14.0, fy + 37.0, codec_hint, COL_BLOOD)
 
                 draw_action_button(mut pw, .MonoMdBold, lay.primary_btn, "INICIAR COMPARTILHAMENTO  ->", true, s.mouse_x, s.mouse_y)
+                if !s.saved_code.is_empty() {
+                    let reuse_pretty = protocol.format_code(s.saved_code)
+                    pw.draw_text(.MonoSm, lay.primary_btn.x + lay.primary_btn.w + 18.0, lay.primary_btn.y + 14.0, "código: $reuse_pretty", COL_MUTED)
+                    draw_action_button(mut pw, .MonoSm, lay.new_code_btn, "NOVO CÓDIGO", false, s.mouse_x, s.mouse_y)
+                }
             } else {
                 pw.draw_text(.MonoSm, x, lay.code_box.y - 20.0, "CÓDIGO DA SALA (6 CARACTERES)", COL_MUTED)
                 draw_command_input(
@@ -741,21 +782,25 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
             }
             pw.draw_text_centered(.MonoSm, lay.copy_link_btn, link_lbl, link_col)
 
+            let uptime_lbl = format_live_duration(live_elapsed_secs(s, now_ns))
             let viewers_lbl = if s.viewers == 1 { "1 assistindo" } else { "${s.viewers} assistindo" }
-            let tx = 600.0
-            if w > 1060.0 {
-                pw.draw_text(.MonoSm, tx, 22.0, viewers_lbl, COL_TEXT)
+            let tx = 598.0
+            if w > 980.0 {
+                pw.draw_text(.MonoSm, tx, 22.0, uptime_lbl, COL_TEXT_BRIGHT)
+            }
+            if w > 1120.0 {
+                pw.draw_text(.MonoSm, tx + 64.0, 22.0, viewers_lbl, COL_TEXT)
             }
             let res_lbl = "${s.tex_w}x${s.tex_h}"
             let fps_lbl = format_fps(s.fps_tenths)
-            if w > 1200.0 {
-                pw.draw_text(.MonoSm, tx + 102.0, 22.0, res_lbl, COL_MUTED)
-                pw.draw_text(.MonoSm, tx + 186.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+            if w > 1260.0 {
+                pw.draw_text(.MonoSm, tx + 166.0, 22.0, res_lbl, COL_MUTED)
+                pw.draw_text(.MonoSm, tx + 250.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
             }
-            if w > 1340.0 {
+            if w > 1400.0 {
                 let max_fps: f32 = if s.target_fps == FPS_60 { 600.0 } else { 300.0 }
                 let ratio = s.fps_tenths.to_f32() / max_fps
-                draw_hatched_bar(mut pw, Rect { x: tx + 258.0, y: 23.0, w: 72.0, h: 10.0 }, ratio)
+                draw_hatched_bar(mut pw, Rect { x: tx + 322.0, y: 23.0, w: 72.0, h: 10.0 }, ratio)
             }
 
             draw_action_button(mut pw, .MonoSm, lay.switch_src_btn, "FONTE", s.source_picker_open, s.mouse_x, s.mouse_y)
@@ -791,7 +836,7 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
                 let big_code = protocol.format_code(s.active_code)
                 pw.draw_text(.Display, bx + 24.0, cy + 56.0, big_code, COL_TEXT_BRIGHT)
 
-                let stat_line = "${s.tex_w}x${s.tex_h}  ·  $fps_lbl  ·  ${s.last_payload_kb} kb/quadro  ·  $viewers_lbl"
+                let stat_line = "${s.tex_w}x${s.tex_h}  ·  $fps_lbl  ·  $uptime_lbl  ·  $viewers_lbl"
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 114.0, stat_line, COL_BLOOD_BRIGHT)
                 let share_link = "${effective_web_base_url(s)}/watch/$big_code"
                 pw.draw_text(.MonoSm, bx + 24.0, cy + 140.0, "web: $share_link", COL_MUTED)
@@ -827,18 +872,21 @@ pub fn render_app(mut pw: PlatformWindow, s: AppState, now_ns: u64) needs { Sdl,
             let pretty = protocol.format_code(s.active_code)
             pw.draw_text(.MonoMdBold, 266.0, 21.0, pretty, COL_TEXT_BRIGHT)
 
-            let res_lbl = "${s.tex_w}x${s.tex_h}"
-            pw.draw_text(.MonoSm, 360.0, 22.0, res_lbl, COL_MUTED)
-            let fps_lbl = format_fps(s.fps_tenths)
-            pw.draw_text(.MonoSm, 452.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+            let uptime_lbl = format_live_duration(live_elapsed_secs(s, now_ns))
+            pw.draw_text(.MonoSm, 350.0, 22.0, uptime_lbl, COL_TEXT_BRIGHT)
 
-            if w > 960.0 {
+            let res_lbl = "${s.tex_w}x${s.tex_h}"
+            pw.draw_text(.MonoSm, 420.0, 22.0, res_lbl, COL_MUTED)
+            let fps_lbl = format_fps(s.fps_tenths)
+            pw.draw_text(.MonoSm, 506.0, 22.0, fps_lbl, COL_BLOOD_BRIGHT)
+
+            if w > 1020.0 {
                 let ratio = s.fps_tenths.to_f32() / 600.0
-                draw_hatched_bar(mut pw, Rect { x: 534.0, y: 23.0, w: 86.0, h: 10.0 }, ratio)
+                draw_hatched_bar(mut pw, Rect { x: 586.0, y: 23.0, w: 78.0, h: 10.0 }, ratio)
                 let transport_lbl = if s.udp_active { "UDP" } else { "TCP" }
                 let v_lbl = "$transport_lbl · ${s.viewers} online"
                 let tcol = if s.udp_active { COL_BLOOD_BRIGHT } else { COL_MUTED }
-                pw.draw_text(.MonoSm, 634.0, 22.0, v_lbl, tcol)
+                pw.draw_text(.MonoSm, 676.0, 22.0, v_lbl, tcol)
             }
 
             let mute_lbl = if s.viewer_muted { "MUDO (M)" } else { "SOM: ON" }

@@ -101,12 +101,26 @@ priv fn parse_app_cli(args: Vec<str>, default_server: str, default_web_url: str)
     AppCli { server_addr, password, web_url, auto_share, auto_portal, auto_watch, quality, target_fps, codec_mode, no_audio, show_help }
 }
 
-priv fn stop_active_session(mut pw: PlatformWindow, mut state: AppState, stop_flag: view Shared<Atomic<bool>>) {
+priv fn persist_state_config(state: AppState) needs { std.sys.Env, std.sys.Fs } {
+    save_local_config(LocalConfig {
+        password: state.password_input.clone()
+        last_code: state.saved_code.clone()
+        last_code_expires_unix: state.saved_code_expires_unix
+    })
+}
+
+priv fn stop_active_session(mut pw: PlatformWindow, mut state: AppState, stop_flag: view Shared<Atomic<bool>>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let was_sharing = state.mode is .Sharing
     stop_flag.with({ a => a.store(true, .Release) })
     state.has_frame = false
     state.fps_tenths = 0
     state.fps_window_frames = 0
+    state.live_started_ns = 0
     pw.clear_video_frame()
+    if was_sharing && !state.saved_code.is_empty() {
+        state.saved_code_expires_unix = now_unix_secs() + CODE_REUSE_TTL_SECS
+        persist_state_config(state)
+    }
 }
 
 priv fn refresh_window_list(mut state: AppState, runtime_dir: Option<str>, hypr_sig: Option<str>) needs { WinUser, std.sys.Net, std.sys.Process, std.sys.Unix } {
@@ -129,7 +143,11 @@ priv fn refresh_window_list(mut state: AppState, runtime_dir: Option<str>, hypr_
     }
 }
 
-priv fn start_share(mut state: AppState, disp: DisplayEnv, cmd_sink: std.sync.Sink<WorkerCmd>, stop_flag: view Shared<Atomic<bool>>) {
+priv fn start_share(mut state: AppState, disp: DisplayEnv, cmd_sink: std.sync.Sink<WorkerCmd>, stop_flag: view Shared<Atomic<bool>>) needs { std.sys.Clock } {
+    if !state.saved_code.is_empty() && now_unix_secs() >= state.saved_code_expires_unix {
+        state.saved_code = ""
+        state.saved_code_expires_unix = 0
+    }
     let target: CaptureTarget = match state.source_tab {
         .FullScreen => {
             state.active_source_label = "tela inteira"
@@ -162,9 +180,11 @@ priv fn start_share(mut state: AppState, disp: DisplayEnv, cmd_sink: std.sync.Si
     state.status_msg = "conectando ao servidor..."
     state.has_frame = false
     state.viewers = 0
+    state.live_started_ns = 0
     let _ = cmd_sink.try_send(.StartShare {
         server_addr: state.server_input.clone()
         password: state.password_input.clone()
+        preferred_code: state.saved_code.clone()
         quality: state.quality
         target_fps: state.target_fps
         codec_mode: state.codec_mode
@@ -214,7 +234,7 @@ priv fn drain_worker_events(
     ev_ch: std.sync.Channel<WorkerEvent>,
     recycle_sink: std.sync.Sink<Vec<u8>>,
     now_ns: u64
-) -> (bool, bool) needs { Sdl, WinUser } {
+) -> (bool, bool) needs { Sdl, WinUser, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let dirty = false
     let latest_frame: Option<(u32, u32, FrameFormat, Vec<u8>)> = .None
     loop {
@@ -233,6 +253,12 @@ priv fn drain_worker_events(
             .ShareStarted { code, udp_active } => {
                 state.mode = .Sharing
                 state.active_code = code.clone()
+                state.saved_code = code.clone()
+                state.saved_code_expires_unix = now_unix_secs() + CODE_REUSE_TTL_SECS
+                persist_state_config(state)
+                if state.live_started_ns == 0 {
+                    state.live_started_ns = now_ns
+                }
                 state.udp_active = udp_active
                 state.viewers = 0
                 state.source_picker_open = false
@@ -252,6 +278,9 @@ priv fn drain_worker_events(
             .WatchJoined { code, viewers, udp_active } => {
                 state.mode = .Watching
                 state.active_code = code.clone()
+                if state.live_started_ns == 0 {
+                    state.live_started_ns = now_ns
+                }
                 state.udp_active = udp_active
                 state.viewers = viewers
                 state.status_is_error = false
@@ -262,6 +291,11 @@ priv fn drain_worker_events(
                 dirty = true
                 let mode_tag = if udp_active { "UDP" } else { "TCP" }
                 pw.set_title("ShareBlood - Assistindo (${protocol.format_code(code)} · $mode_tag)")
+            }
+            .LiveTimeSynced { elapsed_secs } => {
+                let delta_ns = elapsed_secs * 1_000_000_000
+                state.live_started_ns = if now_ns > delta_ns { now_ns - delta_ns } else { 1 }
+                dirty = true
             }
             .ViewerCountUpdated { count } => {
                 state.viewers = count
@@ -290,6 +324,7 @@ priv fn drain_worker_events(
                 state.active_code = ""
                 state.viewers = 0
                 state.has_frame = false
+                state.live_started_ns = 0
                 state.source_picker_open = false
                 state.status_msg = message
                 state.status_is_error = is_error
@@ -332,7 +367,7 @@ priv fn handle_click(
     audio_flag: view Shared<Atomic<bool>>,
     mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Sdl, WinUser, WinKernel, std.sys.Net, std.sys.Process, std.sys.Unix } {
+) needs { Sdl, WinUser, WinKernel, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } {
     let lay = compute_layout(state.win_w, state.win_h, state.mode, state.source_tab)
 
     match state.mode {
@@ -414,6 +449,14 @@ priv fn handle_click(
                 if platform_supports_h264() && rect_contains(lay.codec_h264, px, py) { state.codec_mode = .H264Gpu; return }
                 if rect_contains(lay.primary_btn, px, py) {
                     start_share(mut state, disp, cmd_sink, stop_flag)
+                    return
+                }
+                if !state.saved_code.is_empty() && rect_contains(lay.new_code_btn, px, py) {
+                    state.saved_code = ""
+                    state.saved_code_expires_unix = 0
+                    state.status_is_error = false
+                    state.status_msg = "próxima transmissão vai gerar um código novo"
+                    persist_state_config(state)
                     return
                 }
             } else {
@@ -531,7 +574,7 @@ priv fn run_ui_loop(
     audio_flag: view Shared<Atomic<bool>>,
     mute_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> u8 needs { Ft, Sdl, WinUser, WinGdi, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+) -> u8 needs { Ft, Sdl, WinUser, WinGdi, WinKernel, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let pw_opt = PlatformWindow.open("ShareBlood", 1120, 740)
     let pw = match move pw_opt {
         .Some(w) => w
@@ -539,8 +582,17 @@ priv fn run_ui_loop(
     }
     defer pw.close()
 
+    let saved_cfg = load_local_config()
+    let now_unix = now_unix_secs()
+
     let state = AppState.new(cli.server_addr)
-    state.password_input = cli.password.clone()
+    if !cli.password.is_empty() {
+        state.password_input = cli.password.clone()
+    } else if !saved_cfg.password.is_empty() {
+        state.password_input = saved_cfg.password.clone()
+    }
+    state.saved_code = saved_cfg.active_reusable_code(now_unix)
+    state.saved_code_expires_unix = if state.saved_code.is_empty() { 0 } else { saved_cfg.last_code_expires_unix }
     state.web_url_override = cli.web_url.clone()
     state.quality = cli.quality
     state.target_fps = cli.target_fps
@@ -564,6 +616,7 @@ priv fn run_ui_loop(
     let running = true
     let needs_redraw = true
     let prev_copied_active = false
+    let last_live_sec: u64 = 0
 
     while running {
         let (fw, fh) = pw.size()
@@ -698,6 +751,17 @@ priv fn run_ui_loop(
         if worker_dirty {
             needs_redraw = true
         }
+        if state.mode is .Sharing || state.mode is .Watching {
+            let cur_live_sec = if state.live_started_ns > 0 && now_ns >= state.live_started_ns {
+                (now_ns - state.live_started_ns) / 1_000_000_000
+            } else {
+                0
+            }
+            if cur_live_sec != last_live_sec {
+                last_live_sec = cur_live_sec
+                needs_redraw = true
+            }
+        }
         if needs_redraw {
             render_app(mut pw, state, now_ns)
             needs_redraw = false
@@ -715,7 +779,7 @@ priv fn run_ui_loop(
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     std.sys.Process.ignore_sigpipe()
     let default_server = std.sys.Env.var("SB_SERVER") ?? DEFAULT_REMOTE_SERVER
     let default_web = std.sys.Env.var("SB_WEB_URL") ?? ""

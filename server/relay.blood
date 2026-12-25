@@ -169,17 +169,20 @@ priv fn handle_host_session(
     mut reader: protocol.ConnReader,
     hub: view Shared<Mutex<Hub>>,
     reconnect_code: Option<str>,
+    preferred_code: Option<str>,
     udp_port: u16,
     udp_tx_fd: Option<std.os.BorrowedFd>,
     verbose: bool
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let scratch = std.bytes.Bytes.with_capacity(65536)
     let is_reconnect = reconnect_code.is_some()
+    let now_ns = std.sys.Clock.now()
+    let pref = preferred_code ?? ""
     let created_opt: Option<(str, u64)> = try {
         Shared.with_mutex(hub) { mut h =>
             match reconnect_code {
                 .Some(rc) => h.reattach_host(rc)?
-                .None => h.create_room_with_token()?
+                .None => h.create_room_with_preferred(pref, now_ns)?
             }
         }
     } catch {
@@ -383,7 +386,7 @@ priv fn handle_viewer_session(
     hub: view Shared<Mutex<Hub>>,
     udp_port: u16,
     verbose: bool
-) needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let scratch = std.bytes.Bytes.with_capacity(256)
     let norm_res = try protocol.normalize_code(raw_code)
     let code = match move norm_res {
@@ -458,6 +461,16 @@ priv fn handle_viewer_session(
                 .Some(.Some(.RequestKeyframe)) => {
                     Shared.with_mutex(hub) { mut h =>
                         h.request_keyframe(code)
+                    }
+                }
+                .Some(.Some(.LiveTime { .. })) => {
+                    let now_ns = std.sys.Clock.now()
+                    let elapsed = Shared.with_mutex(hub) { mut h =>
+                        h.room_elapsed_secs(code, now_ns)
+                    }
+                    if !send_msg_nb(fd, .LiveTime { elapsed_secs: elapsed }, mut scratch) {
+                        peer_dead = true
+                        break
                     }
                 }
                 .Some(.Some(.Ping { nonce })) => {
@@ -594,21 +607,28 @@ priv fn handle_client(
                 send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha obrigatoria para compartilhar neste servidor", mut scratch)
                 return
             }
-            handle_host_session(fd, mut reader, hub, .None, cfg.udp_port, .None, cfg.verbose)
+            handle_host_session(fd, mut reader, hub, .None, .None, cfg.udp_port, .None, cfg.verbose)
         }
         .HelloHostAuth { password } => {
             if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
                 send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
                 return
             }
-            handle_host_session(fd, mut reader, hub, .None, cfg.udp_port, .None, cfg.verbose)
+            handle_host_session(fd, mut reader, hub, .None, .None, cfg.udp_port, .None, cfg.verbose)
+        }
+        .HelloHostWithCode { code, password } => {
+            if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
+                send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
+                return
+            }
+            handle_host_session(fd, mut reader, hub, .None, .Some(code), cfg.udp_port, .None, cfg.verbose)
         }
         .ReconnectHost { code, password } => {
             if !cfg.host_password.is_empty() && !protocol.constant_time_eq(password, cfg.host_password) {
                 send_error(fd, protocol.ERR_UNAUTHORIZED, "Senha de transmissao incorreta", mut scratch)
                 return
             }
-            handle_host_session(fd, mut reader, hub, .Some(code), cfg.udp_port, .None, cfg.verbose)
+            handle_host_session(fd, mut reader, hub, .Some(code), .None, cfg.udp_port, .None, cfg.verbose)
         }
         .JoinRoom { code } => handle_viewer_session(fd, mut reader, code, hub, cfg.udp_port, cfg.verbose)
         .Ping { nonce } => {

@@ -57,6 +57,7 @@ pub linear struct Room {
     pub code: str
     pub active: bool
     pub host_connected: bool
+    pub started_at_ns: u64
     pub detached_at_ns: u64
     pub viewer_count: u32
     pub frame_seq: u64
@@ -193,58 +194,96 @@ pub fn Hub.close(move hub: Hub) {
     }
 }
 
-/// Allocates a new unique share code and UDP host token, respecting `max_rooms`.
-pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { std.sys.Random } fails { std.os.Errno } {
+/// Allocates a new unique share code (or reuses `preferred_code` when valid and currently free)
+/// and UDP host token, respecting `max_rooms` and recording `started_at_ns`.
+pub fn Hub.create_room_with_preferred(
+    mut hub: Hub,
+    preferred_code: str,
+    now_ns: u64
+) -> Option<(str, u64)> needs { std.sys.Random } fails { std.os.Errno } {
     if hub.index.len() >= hub.max_rooms {
         return .None
     }
     let host_token = random_u64()?
-    loop (attempt: u64 = 0) {
-        let rand_bytes = std.sys.Random.bytes(6)?
-        let code = protocol.generate_code(rand_bytes)
-        if !hub.index.contains(code) || attempt > 64 {
-            let room = Room {
-                code: code.clone()
-                active: true
-                host_connected: true
-                detached_at_ns: 0
-                viewer_count: 0
-                frame_seq: 0
-                host_udp_token: host_token
-                host_udp_addr: .None
-                host_uses_udp: false
-                gop_corrupted: false
-                keyframe_req_seq: 0
-                udp_viewers: []
-                udp_reasm: protocol.UdpReassembler.new()
-                single_packet: .None
-                gop: Vec.new_linear<GopPacket>()
-                audio_seq: 0
-                audio_ring: Vec.new_linear<GopPacket>()
-                notify: Shared.new(std.sync.WaitFlag.new())
+
+    let chosen_code = ""
+    if !preferred_code.is_empty() {
+        if (try protocol.normalize_code(preferred_code)).ok() is .Some(norm) {
+            if !hub.index.contains(norm) {
+                chosen_code = norm
             }
-            let slot: u64 = match (try hub.free_slots.pop()).ok() {
-                .Some(free_idx) => {
-                    let prev = std.mem.replace(mut hub.slots[free_idx], .Some(move room))
-                    match move prev {
-                        .Some(old) => release_room(move old)
-                        .None => ()
-                    }
-                    free_idx
-                }
-                .None => {
-                    let idx = hub.slots.len()
-                    hub.slots.push_linear(.Some(move room))
-                    idx
-                }
-            }
-            hub.index.insert(code.clone(), slot)
-            hub.host_tokens.insert(host_token, slot)
-            hub.total_rooms_created += 1
-            return .Some((code, host_token))
         }
-        continue(attempt + 1)
     }
+
+    if chosen_code.is_empty() {
+        loop (attempt: u64 = 0) {
+            let rand_bytes = std.sys.Random.bytes(6)?
+            let cand = protocol.generate_code(rand_bytes)
+            if !hub.index.contains(cand) || attempt > 64 {
+                chosen_code = cand
+                break
+            }
+            continue(attempt + 1)
+        }
+    }
+
+    let room = Room {
+        code: chosen_code.clone()
+        active: true
+        host_connected: true
+        started_at_ns: now_ns
+        detached_at_ns: 0
+        viewer_count: 0
+        frame_seq: 0
+        host_udp_token: host_token
+        host_udp_addr: .None
+        host_uses_udp: false
+        gop_corrupted: false
+        keyframe_req_seq: 0
+        udp_viewers: []
+        udp_reasm: protocol.UdpReassembler.new()
+        single_packet: .None
+        gop: Vec.new_linear<GopPacket>()
+        audio_seq: 0
+        audio_ring: Vec.new_linear<GopPacket>()
+        notify: Shared.new(std.sync.WaitFlag.new())
+    }
+    let slot: u64 = match (try hub.free_slots.pop()).ok() {
+        .Some(free_idx) => {
+            let prev = std.mem.replace(mut hub.slots[free_idx], .Some(move room))
+            match move prev {
+                .Some(old) => release_room(move old)
+                .None => ()
+            }
+            free_idx
+        }
+        .None => {
+            let idx = hub.slots.len()
+            hub.slots.push_linear(.Some(move room))
+            idx
+        }
+    }
+    hub.index.insert(chosen_code.clone(), slot)
+    hub.host_tokens.insert(host_token, slot)
+    hub.total_rooms_created += 1
+    .Some((chosen_code, host_token))
+}
+
+/// Allocates a new unique share code and UDP host token, respecting `max_rooms`.
+pub fn Hub.create_room_with_token(mut hub: Hub) -> Option<(str, u64)> needs { std.sys.Random } fails { std.os.Errno } {
+    hub.create_room_with_preferred("", 0)?
+}
+
+/// Returns how many whole seconds the room `code` has been live, given monotonic `now_ns`.
+pub fn Hub.room_elapsed_secs(hub: Hub, code: str, now_ns: u64) -> u64 {
+    let .Some(slot_v) = hub.index.get_view(code) else { return 0 }
+    let slot = slot_v.to_owned()
+    if slot >= hub.slots.len() { return 0 }
+    let .Some(r) = hub.slots[slot] else { return 0 }
+    if !r.active || r.started_at_ns == 0 || now_ns < r.started_at_ns {
+        return 0
+    }
+    (now_ns - r.started_at_ns) / 1_000_000_000
 }
 
 /// Allocates a new unique share code and inserts the room into `hub`.

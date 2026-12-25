@@ -1,0 +1,135 @@
+namespace app
+
+// Local persistent user config (Linux: ~/.config/share-blood/config.json, Windows: %APPDATA%\ShareBlood\config.json).
+// Persists the last accepted host password and a reusable room code (valid for 2 hours).
+
+pub const CODE_REUSE_TTL_SECS: i64 = 7200
+
+@derive(Eq)
+pub struct LocalConfig {
+    pub password: str = ""
+    pub last_code: str = ""
+    pub last_code_expires_unix: i64 = 0
+}
+
+pub fn LocalConfig.empty() -> LocalConfig {
+    LocalConfig {}
+}
+
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// Returns the active reusable 6-char room code if still within its TTL, or `""` if expired/absent.
+pub fn LocalConfig.active_reusable_code(cfg: LocalConfig, now_unix: i64) -> str {
+    if cfg.last_code.is_empty() || cfg.last_code_expires_unix <= now_unix {
+        return ""
+    }
+    match (try protocol.normalize_code(cfg.last_code)).ok() {
+        .Some(c) => c
+        .None => ""
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        "$dir$name"
+    } else {
+        "$dir$sep$name"
+    }
+}
+
+/// Resolves the OS-appropriate per-user config directory for ShareBlood.
+pub fn local_config_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(ad) && !ad.is_empty() {
+            return .Some(join_path(ad, "ShareBlood"))
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(up) && !up.is_empty() {
+            return .Some(join_path(up, ".share-blood"))
+        }
+        return .None
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(join_path(xdg, "share-blood"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(join_path(join_path(home, ".config"), "share-blood"))
+    }
+    .None
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c >= 32 { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// Serializes `LocalConfig` as clean UTF-8 JSON.
+pub fn serialize_local_config(cfg: LocalConfig) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\n  \"password\": ")
+    push_json_escaped(mut out, cfg.password)
+    out.push_str(",\n  \"last_code\": ")
+    push_json_escaped(mut out, cfg.last_code)
+    out.push_str(",\n  \"last_code_expires_unix\": ")
+    if cfg.last_code_expires_unix < 0 {
+        out.push_byte('0')
+    } else {
+        out.push_u64(cfg.last_code_expires_unix.to_u64())
+    }
+    out.push_str("\n}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `LocalConfig` from JSON bytes, falling back to defaults on invalid/missing fields.
+pub fn parse_local_config(raw: [u8]) -> LocalConfig {
+    let cur = std.json.Cursor.new(raw)
+    let password = (try cur.str_or("password", "")).ok() ?? ""
+    let last_code = (try cur.str_or("last_code", "")).ok() ?? ""
+    let last_code_expires_unix = (try cur.i64_or("last_code_expires_unix", 0)).ok() ?? 0
+    LocalConfig { password, last_code, last_code_expires_unix }
+}
+
+/// Loads saved local config from disk (returns empty defaults if file doesn't exist yet).
+pub fn load_local_config() -> LocalConfig needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = local_config_dir() else {
+        return LocalConfig.empty()
+    }
+    let path = join_path(dir, "config.json")
+    let raw_res = try std.sys.Fs.read(path)
+    match move raw_res {
+        .Ok(bytes) => parse_local_config(bytes)
+        .Err(_) => LocalConfig.empty()
+    }
+}
+
+/// Persists `cfg` to disk with owner-only permissions (`0600` on Linux/Unix).
+pub fn save_local_config(cfg: LocalConfig) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = local_config_dir() else {
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = join_path(dir, "config.json")
+    let bytes = serialize_local_config(cfg)
+    let os_path = std.path.OsPath.from_str(path)
+    let fd_res = try std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600)
+    match move fd_res {
+        .Ok(fd) => {
+            let _ = try std.sys.Fs.write_all(fd, bytes)
+            let _ = try std.sys.Fs.close(move fd)
+        }
+        .Err(_) => {
+            let _ = try std.sys.Fs.write(path, bytes)
+        }
+    }
+}

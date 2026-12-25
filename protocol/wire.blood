@@ -21,6 +21,8 @@ pub const TAG_UDP_READY: u8 = 12
 pub const TAG_REQUEST_KEYFRAME: u8 = 13
 pub const TAG_AUDIO: u8 = 14
 pub const TAG_RECONNECT_HOST: u8 = 15
+pub const TAG_HELLO_HOST_CODE: u8 = 16
+pub const TAG_LIVE_TIME: u8 = 17
 
 pub const CODEC_JPEG: u8 = 1
 pub const CODEC_PNG: u8 = 2
@@ -53,6 +55,7 @@ pub enum WireError {
 pub enum Message {
     HelloHost
     HelloHostAuth { password: str }
+    HelloHostWithCode { code: str, password: str }
     ReconnectHost { code: str, password: str }
     RoomCreated { code: str }
     JoinRoom { code: str }
@@ -66,6 +69,7 @@ pub enum Message {
     UdpReady { udp_port: u16, token: u64 }
     RequestKeyframe
     Audio { seq: u64, sample_rate: u32, channels: u8, codec: u8, data: Vec<u8> }
+    LiveTime { elapsed_secs: u64 }
 }
 
 pub enum DecodeStep {
@@ -101,6 +105,12 @@ pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
         .HelloHost => push_header(mut out, TAG_HELLO_HOST, 0)
         .HelloHostAuth { password } => {
             push_header(mut out, TAG_HELLO_HOST_AUTH, password.len())
+            out.push_str(password)
+        }
+        .HelloHostWithCode { code, password } => {
+            push_header(mut out, TAG_HELLO_HOST_CODE, 1 + code.len() + password.len())
+            out.push_byte(code.len().to_u8())
+            out.push_str(code)
             out.push_str(password)
         }
         .ReconnectHost { code, password } => {
@@ -162,6 +172,10 @@ pub fn encode(msg: Message, mut out: std.bytes.Bytes) {
             out.push_byte(codec)
             out.push_bytes(data)
         }
+        .LiveTime { elapsed_secs } => {
+            push_header(mut out, TAG_LIVE_TIME, 8)
+            out.push_u64_be(elapsed_secs)
+        }
     }
 }
 
@@ -215,6 +229,18 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
         TAG_HELLO_HOST_AUTH => {
             let password = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail .BadUtf8 }
             .HelloHostAuth { password }
+        }
+        TAG_HELLO_HOST_CODE => {
+            if payload.len() < 1 {
+                fail .TruncatedPayload
+            }
+            let clen = payload[0].to_u64()
+            if 1 + clen > payload.len() {
+                fail .TruncatedPayload
+            }
+            let code = std.text.from_utf8_slice(payload[1..(1 + clen)]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            let password = std.text.from_utf8_slice(payload[(1 + clen)..]) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .HelloHostWithCode { code, password }
         }
         TAG_RECONNECT_HOST => {
             if payload.len() < 1 {
@@ -307,6 +333,12 @@ pub fn try_decode(buf: [u8]) -> DecodeStep fails { WireError } {
             tmp.push_bytes(data_slice)
             let data = std.bytes.Bytes.into_vec(move tmp)
             .Audio { seq, sample_rate, channels, codec, data }
+        }
+        TAG_LIVE_TIME => {
+            if payload.len() < 8 {
+                fail .TruncatedPayload
+            }
+            .LiveTime { elapsed_secs: read_u64_be(payload, 0) }
         }
         _ => fail .UnknownTag { tag }
     }
