@@ -79,6 +79,28 @@ jobs:
           blood build app.main -o share-blood-app-windows-x64.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Set PE Optional Header Subsystem = 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI) so launching
+          # share-blood-app-windows-x64.exe from Explorer never spawns a background CMD window!
+          $exePath = (Resolve-Path "share-blood-app-windows-x64.exe").Path
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Invalid MZ header" }
+          $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) {
+            throw "Invalid PE signature"
+          }
+          $optOff = $peOff + 24
+          $subOff = $optOff + 68
+          $oldSub = [System.BitConverter]::ToUInt16($bytes, $subOff)
+          if ($oldSub -ne 3 -and $oldSub -ne 2) { throw "Unexpected PE Subsystem: $oldSub" }
+          $bytes[$subOff] = 2
+          $bytes[$subOff + 1] = 0
+          # Clear Optional Header CheckSum (offset +64, 4 bytes) — valid per PE spec for user-mode EXEs.
+          $bytes[$optOff + 64] = 0; $bytes[$optOff + 65] = 0; $bytes[$optOff + 66] = 0; $bytes[$optOff + 67] = 0
+          [System.IO.File]::WriteAllBytes($exePath, $bytes)
+          $newSub = [System.BitConverter]::ToUInt16([System.IO.File]::ReadAllBytes($exePath), $subOff)
+          if ($newSub -ne 2) { throw "Failed to set WINDOWS_GUI subsystem" }
+          Write-Host "Patched share-blood-app-windows-x64.exe PE Subsystem: $oldSub -> $newSub (WINDOWS_GUI)"
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

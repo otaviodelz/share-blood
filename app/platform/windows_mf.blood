@@ -150,6 +150,22 @@ priv fn guid_codecapi_force_keyframe() -> WinGuid {
     WinGuid { d1: 0x398C1B98, d2: 0x8353, d3: 0x475A, d4: [0x9E, 0xF2, 0x8F, 0x26, 0x5D, 0x26, 0x03, 0x45] }
 }
 
+priv fn guid_codecapi_quality_vs_speed() -> WinGuid {
+    WinGuid { d1: 0x98332DF8, d2: 0x03CD, d3: 0x476B, d4: [0x89, 0xFA, 0x3F, 0x9E, 0x44, 0x2D, 0xEC, 0x9F] }
+}
+
+priv fn guid_codecapi_b_picture_count() -> WinGuid {
+    WinGuid { d1: 0x8D390AAC, d2: 0xDC5C, d3: 0x4200, d4: [0xB5, 0x7F, 0x81, 0x4D, 0x04, 0xBA, 0xBA, 0xB2] }
+}
+
+priv fn guid_codecapi_rate_control_mode() -> WinGuid {
+    WinGuid { d1: 0x1C0608E9, d2: 0x370C, d3: 0x4710, d4: [0x8A, 0x58, 0xCB, 0x61, 0x81, 0xC4, 0x24, 0x23] }
+}
+
+priv fn guid_codecapi_num_worker_threads() -> WinGuid {
+    WinGuid { d1: 0xB0C8BF60, d2: 0x16F7, d3: 0x4951, d4: [0xA3, 0x0B, 0x1D, 0xB1, 0x60, 0x92, 0x93, 0xD6] }
+}
+
 // ---------------------------------------------------------------------------
 // Windows Media Foundation & COM FFI Services (mfplat.dll + ole32.dll + @indirect)
 // ---------------------------------------------------------------------------
@@ -642,13 +658,26 @@ pub fn WinH264Encoder.open(width: u32, height: u32, fps: u32, bitrate_bps: u32) 
         return .None
     }
 
-    // Configure low-latency + GOP size via ICodecAPI before setting media types.
+    // Configure real-time 60fps low-latency encoding via ICodecAPI before setting media types:
+    // - LowLatencyMode = TRUE (0-frame reorder buffer)
+    // - QualityVsSpeed = 0 (fastest real-time preset; 3-5x faster than default 50!)
+    // - DefaultBPictureCount = 0 (zero B-frames)
+    // - RateControlMode = 4 (eAVEncCommonRateControlMode_LowDelayVBR)
+    // - NumWorkerThreads = 0 (auto multi-core parallel slice encoding)
+    // - GOPSize = 2 * fps (2-second keyframe interval)
     let codec_api: u64 = 0
     if WinCom.query_interface(com_vtable_fn(mft, 0), mft, guid_iid_icodecapi(), mut codec_api) >= 0 && codec_api != 0 {
+        let set_fp = com_vtable_fn(codec_api, 9)
         let v_true = WinVariant { vt: VT_BOOL, r1: 0, r2: 0, r3: 0, val: 0xFFFF, pad: 0 }
-        let _ = WinCom.codec_set_value(com_vtable_fn(codec_api, 9), codec_api, guid_low_latency(), v_true)
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_low_latency(), v_true)
+        let v_zero = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: 0, pad: 0 }
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_quality_vs_speed(), v_zero)
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_b_picture_count(), v_zero)
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_num_worker_threads(), v_zero)
+        let v_rc = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: 4, pad: 0 }
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_rate_control_mode(), v_rc)
         let v_gop = WinVariant { vt: VT_UI4, r1: 0, r2: 0, r3: 0, val: (eff_fps * 2).to_u64(), pad: 0 }
-        let _ = WinCom.codec_set_value(com_vtable_fn(codec_api, 9), codec_api, guid_codecapi_gop_size(), v_gop)
+        let _ = WinCom.codec_set_value(set_fp, codec_api, guid_codecapi_gop_size(), v_gop)
     }
 
     // 1) Set OUTPUT media type FIRST (H.264 Annex-B Main profile) — required by Microsoft H.264 MFT!

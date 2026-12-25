@@ -445,6 +445,20 @@ pub fn platform_delay(ms: u32) needs { Sdl, WinKernel } {
     }
 }
 
+/// Enables 1 ms OS timer resolution on Windows (`timeBeginPeriod(1)`) for accurate 60 FPS pacing.
+pub fn platform_timer_high_res_begin() needs { WinMm } {
+    if std.os.target() is .Windows {
+        let _ = WinMm.time_begin_period(1)
+    }
+}
+
+/// Restores default OS timer resolution on Windows (`timeEndPeriod(1)`).
+pub fn platform_timer_high_res_end() needs { WinMm } {
+    if std.os.target() is .Windows {
+        let _ = WinMm.time_end_period(1)
+    }
+}
+
 pub fn PlatformWindow.clipboard_get(pw: PlatformWindow) -> str needs { Sdl, WinUser, WinKernel } {
     if std.os.target() is .Windows {
         win_clipboard_get(pw.win.hwnd)
@@ -577,11 +591,16 @@ pub fn platform_list_windows(runtime_dir: Option<str>, hypr_sig: Option<str>) ->
     }
 }
 
-/// Captures one BGRA32 desktop or window frame directly on Windows via Win32 GDI.
+/// Captures one BGRA32 desktop or window frame directly on Windows via persistent `WinCapturer`.
 /// Returns `Some((w, h))` on success, writing BGRA32 pixels into `bgra_out`.
-pub fn platform_capture_win_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -> Option<(u32, u32)> needs { WinUser, WinGdi } {
+pub fn platform_capture_win_bgra(
+    mut cap: WinCapturer,
+    target: CaptureTarget,
+    max_w: u32,
+    mut bgra_out: Vec<u8>
+) -> Option<(u32, u32)> needs { WinUser, WinGdi, WinMf } {
     if std.os.target() is .Windows {
-        win_capture_bgra(target, mut bgra_out)
+        cap.capture(target, max_w, mut bgra_out)
     } else {
         .None
     }

@@ -20,7 +20,7 @@ Package {
             "GetKeyState", "GetCursorInfo", "DrawIconEx", "GetDesktopWindow",
             "FillRect", "FrameRect",
             "CreateCompatibleDC", "DeleteDC", "CreateCompatibleBitmap", "CreateDIBSection",
-            "SelectObject", "DeleteObject", "BitBlt", "StretchDIBits", "GetDIBits",
+            "SelectObject", "DeleteObject", "BitBlt", "StretchBlt", "StretchDIBits", "GetDIBits",
             "SetStretchBltMode", "CreateSolidBrush", "CreatePen",
             "MoveToEx", "LineTo", "CreateFontW", "SetBkMode", "SetTextColor", "TextOutW",
             "GetTextExtentPoint32W",
@@ -28,7 +28,7 @@ Package {
             "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree", "lstrcpynW", "lstrlenW",
             "RtlMoveMemory",
             "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader",
-            "waveOutReset", "waveOutClose",
+            "waveOutReset", "waveOutClose", "timeBeginPeriod", "timeEndPeriod",
             "CoInitializeEx", "CoCreateInstance",
             "MFStartup", "MFCreateMediaType", "MFCreateSample", "MFCreateMemoryBuffer"
         ]

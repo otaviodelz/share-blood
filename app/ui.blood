@@ -484,20 +484,20 @@ priv fn quality_detail(quality: u8, target_fps: u8, source_tab: SourceTab, codec
         else { "máx. 1280px · Blood Tile-Delta LZ4 · Linux <-> Windows" }
     } else if quality == QUALITY_FAST {
         if is_win { "largura máx. 960px · proporção original da janela" }
-        else if fps == FPS_60 { "960x540 · 4.5 Mbps · baixa latência" }
-        else { "960x540 · 2.5 Mbps · economia de banda" }
+        else if fps == FPS_60 { "960x540 · 5 Mbps · baixa latência" }
+        else { "960x540 · 3 Mbps · economia de banda" }
     } else if quality == QUALITY_HIGH {
         if is_win { "largura máx. 1600px · proporção original da janela" }
-        else if fps == FPS_60 { "1600x900 · 10 Mbps · alta nitidez" }
-        else { "1600x900 · 6 Mbps · alta nitidez" }
+        else if fps == FPS_60 { "1600x900 · 14 Mbps · alta nitidez" }
+        else { "1600x900 · 8 Mbps · alta nitidez" }
     } else if quality == QUALITY_NATIVE {
         if is_win { "pixels exatos da janela · zero redimensionamento" }
-        else if fps == FPS_60 { "resolução exata do monitor · 16 Mbps · zero resize" }
-        else { "resolução exata do monitor · 12 Mbps · zero resize" }
+        else if fps == FPS_60 { "resolução exata do monitor · 22 Mbps · zero resize" }
+        else { "resolução exata do monitor · 15 Mbps · zero resize" }
     } else {
         if is_win { "largura máx. 1280px · proporção original da janela" }
-        else if fps == FPS_60 { "1280x720 · 7 Mbps · equilibrado HD" }
-        else { "1280x720 · 4 Mbps · equilibrado HD" }
+        else if fps == FPS_60 { "1280x720 · 8.5 Mbps · equilibrado HD" }
+        else { "1280x720 · 5 Mbps · equilibrado HD" }
     }
 }
 

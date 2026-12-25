@@ -37,9 +37,9 @@ priv const VK_V: u64 = 0x56
 priv const VK_F11: u64 = 0x7a
 
 priv const SRCCOPY: u32 = 0x00cc0020
-priv const CAPTUREBLT: u32 = 0x40000000
 priv const DIB_RGB_COLORS: u32 = 0
 priv const BI_RGB: u32 = 0
+priv const COLORONCOLOR: i32 = 3
 priv const HALFTONE: i32 = 4
 priv const TRANSPARENT: i32 = 1
 priv const PS_SOLID: i32 = 0
@@ -211,9 +211,30 @@ pub shareable extern service WinGdi {
     fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
     fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
     fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 = "CreateCompatibleBitmap"
+    fn create_dib_section(
+        hdc: u64,
+        bmi: WinBitmapInfoHeader,
+        usage: u32,
+        mut ppv_bits: u64,
+        h_section: u64,
+        offset: u32
+    ) -> u64 = "CreateDIBSection"
     fn select_object(hdc: u64, obj: u64) -> u64 = "SelectObject"
     fn delete_object(obj: u64) -> i32 = "DeleteObject"
     fn bit_blt(dst: u64, x: i32, y: i32, cx: i32, cy: i32, src: u64, x1: i32, y1: i32, rop: u32) -> i32 = "BitBlt"
+    fn stretch_blt(
+        dst: u64,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        src: u64,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        rop: u32
+    ) -> i32 = "StretchBlt"
     fn stretch_di_bits(
         hdc: u64,
         x_dest: i32,
@@ -319,6 +340,8 @@ pub shareable extern service WinMm {
     fn wave_out_unprepare_header(hwo: u64, mut hdr: WinWaveHdr, cb_hdr: u32) -> u32 = "waveOutUnprepareHeader"
     fn wave_out_reset(hwo: u64) -> u32 = "waveOutReset"
     fn wave_out_close(hwo: u64) -> u32 = "waveOutClose"
+    fn time_begin_period(period_ms: u32) -> u32 = "timeBeginPeriod"
+    fn time_end_period(period_ms: u32) -> u32 = "timeEndPeriod"
 }
 
 /// Native Windows `winmm.dll` 4-buffer stereo 48kHz S16LE audio playback (zero third-party DLLs).
@@ -1063,7 +1086,7 @@ pub fn WinWindow.draw_video_frame(ww: WinWindow, dst: Rect) needs { WinGdi } {
     if ww.mem_dc == 0 || ww.video_w == 0 || ww.video_h == 0 || ww.video_bgra.is_empty() {
         return
     }
-    let _ = WinGdi.set_stretch_blt_mode(ww.mem_dc, HALFTONE)
+    let _ = WinGdi.set_stretch_blt_mode(ww.mem_dc, COLORONCOLOR)
     let bmi = make_topdown_bmi(ww.video_w.to_i32(), ww.video_h.to_i32())
     let _ = WinGdi.stretch_di_bits(
         ww.mem_dc,
@@ -1178,12 +1201,97 @@ pub fn win_list_windows() -> Vec<WindowEntry> needs { WinUser } {
     out
 }
 
-/// Captures the primary Windows desktop or a specific HWND directly into `bgra_out` (BGRA32)
-/// using native Win32 GDI (`BitBlt` + `DrawIconEx` cursor / `PrintWindow(PW_RENDERFULLCONTENT)`).
-pub fn win_capture_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -> Option<(u32, u32)> needs { WinUser, WinGdi } {
+/// Persistent high-FPS Win32 GDI screen/window capturer backed by a single reused `CreateDIBSection`.
+/// Eliminates per-frame `CreateCompatibleBitmap` + `GetDIBits` copies and drops `CAPTUREBLT` DWM stalls,
+/// scaling full-screen captures directly into the target resolution via `StretchBlt(COLORONCOLOR)`.
+pub struct WinCapturer {
+    screen_dc: u64 = 0
+    mem_dc: u64 = 0
+    dib_bmp: u64 = 0
+    old_bmp: u64 = 0
+    bits_ptr: u64 = 0
+    dib_w: i32 = 0
+    dib_h: i32 = 0
+}
+
+pub fn WinCapturer.new() -> WinCapturer {
+    WinCapturer {}
+}
+
+priv fn WinCapturer.release_dib(mut cap: WinCapturer) needs { WinGdi } {
+    if cap.mem_dc != 0 && cap.old_bmp != 0 {
+        let _ = WinGdi.select_object(cap.mem_dc, cap.old_bmp)
+        cap.old_bmp = 0
+    }
+    if cap.dib_bmp != 0 {
+        let _ = WinGdi.delete_object(cap.dib_bmp)
+        cap.dib_bmp = 0
+    }
+    cap.bits_ptr = 0
+    cap.dib_w = 0
+    cap.dib_h = 0
+}
+
+pub fn WinCapturer.close(mut cap: WinCapturer) needs { WinUser, WinGdi } {
+    cap.release_dib()
+    if cap.mem_dc != 0 {
+        let _ = WinGdi.delete_dc(cap.mem_dc)
+        cap.mem_dc = 0
+    }
+    if cap.screen_dc != 0 {
+        let _ = WinUser.release_dc(0, cap.screen_dc)
+        cap.screen_dc = 0
+    }
+}
+
+priv fn WinCapturer.ensure_dib(mut cap: WinCapturer, w: i32, h: i32) -> bool needs { WinUser, WinGdi } {
+    if w <= 0 || h <= 0 {
+        return false
+    }
+    if cap.screen_dc == 0 {
+        cap.screen_dc = WinUser.get_dc(0)
+        if cap.screen_dc == 0 {
+            return false
+        }
+    }
+    if cap.mem_dc == 0 {
+        cap.mem_dc = WinGdi.create_compatible_dc(cap.screen_dc)
+        if cap.mem_dc == 0 {
+            return false
+        }
+    }
+    if cap.dib_bmp != 0 && cap.dib_w == w && cap.dib_h == h && cap.bits_ptr != 0 {
+        return true
+    }
+    cap.release_dib()
+    let bmi = make_topdown_bmi(w, h)
+    let bits: u64 = 0
+    let bmp = WinGdi.create_dib_section(cap.mem_dc, bmi, DIB_RGB_COLORS, mut bits, 0, 0)
+    if bmp == 0 || bits == 0 {
+        if bmp != 0 {
+            let _ = WinGdi.delete_object(bmp)
+        }
+        return false
+    }
+    cap.old_bmp = WinGdi.select_object(cap.mem_dc, bmp)
+    cap.dib_bmp = bmp
+    cap.bits_ptr = bits
+    cap.dib_w = w
+    cap.dib_h = h
+    true
+}
+
+/// Captures one desktop or window frame directly into `bgra_out` (BGRA32).
+/// For full-screen captures with `max_w > 0`, scales directly in GDI via `StretchBlt(COLORONCOLOR)`.
+pub fn WinCapturer.capture(
+    mut cap: WinCapturer,
+    target: CaptureTarget,
+    max_w: u32,
+    mut bgra_out: Vec<u8>
+) -> Option<(u32, u32)> needs { WinUser, WinGdi, WinMf } {
     let src_hwnd: u64 = 0
-    let cap_w: i32 = 0
-    let cap_h: i32 = 0
+    let src_w: i32 = 0
+    let src_h: i32 = 0
     let origin_x: i32 = 0
     let origin_y: i32 = 0
     let is_window_capture = false
@@ -1197,95 +1305,80 @@ pub fn win_capture_bgra(target: CaptureTarget, mut bgra_out: Vec<u8>) -> Option<
             if WinUser.get_window_rect(entry.hwnd, mut rc) == 0 {
                 return .None
             }
-            cap_w = rc.right - rc.left
-            cap_h = rc.bottom - rc.top
+            src_w = rc.right - rc.left
+            src_h = rc.bottom - rc.top
             origin_x = rc.left
             origin_y = rc.top
             src_hwnd = entry.hwnd
             is_window_capture = true
         }
         _ => {
-            cap_w = WinUser.get_system_metrics(SM_CXSCREEN)
-            cap_h = WinUser.get_system_metrics(SM_CYSCREEN)
+            src_w = WinUser.get_system_metrics(SM_CXSCREEN)
+            src_h = WinUser.get_system_metrics(SM_CYSCREEN)
         }
     }
 
-    if cap_w <= 0 || cap_h <= 0 {
+    if src_w <= 0 || src_h <= 0 {
         return .None
     }
 
-    let screen_dc = WinUser.get_dc(0)
-    if screen_dc == 0 {
+    let (dst_w_u, dst_h_u) = if is_window_capture {
+        (src_w.to_u32(), src_h.to_u32())
+    } else {
+        protocol.fit_target_resolution(src_w.to_u32(), src_h.to_u32(), max_w)
+    }
+    let dst_w = dst_w_u.to_i32()
+    let dst_h = dst_h_u.to_i32()
+
+    if !cap.ensure_dib(dst_w, dst_h) {
         return .None
     }
-    let mem_dc = WinGdi.create_compatible_dc(screen_dc)
-    if mem_dc == 0 {
-        let _ = WinUser.release_dc(0, screen_dc)
-        return .None
-    }
-    let hbm = WinGdi.create_compatible_bitmap(screen_dc, cap_w, cap_h)
-    if hbm == 0 {
-        let _ = WinGdi.delete_dc(mem_dc)
-        let _ = WinUser.release_dc(0, screen_dc)
-        return .None
-    }
-    let old_bm = WinGdi.select_object(mem_dc, hbm)
 
     let captured_ok = false
     if is_window_capture {
-        if WinUser.print_window(src_hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
+        if WinUser.print_window(src_hwnd, cap.mem_dc, PW_RENDERFULLCONTENT) != 0 {
             captured_ok = true
         } else {
             let win_dc = WinUser.get_window_dc(src_hwnd)
             if win_dc != 0 {
-                if WinGdi.bit_blt(mem_dc, 0, 0, cap_w, cap_h, win_dc, 0, 0, SRCCOPY) != 0 {
+                if WinGdi.bit_blt(cap.mem_dc, 0, 0, dst_w, dst_h, win_dc, 0, 0, SRCCOPY) != 0 {
                     captured_ok = true
                 }
                 let _ = WinUser.release_dc(src_hwnd, win_dc)
             }
         }
+    } else if dst_w == src_w && dst_h == src_h {
+        if WinGdi.bit_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, 0, 0, SRCCOPY) != 0 {
+            captured_ok = true
+        }
     } else {
-        if WinGdi.bit_blt(mem_dc, 0, 0, cap_w, cap_h, screen_dc, 0, 0, SRCCOPY | CAPTUREBLT) != 0 {
+        let _ = WinGdi.set_stretch_blt_mode(cap.mem_dc, COLORONCOLOR)
+        if WinGdi.stretch_blt(cap.mem_dc, 0, 0, dst_w, dst_h, cap.screen_dc, 0, 0, src_w, src_h, SRCCOPY) != 0 {
             captured_ok = true
         }
     }
 
-    if captured_ok {
-        // Composite mouse cursor onto the captured frame when inside the captured bounds.
-        let ci = WinCursorInfo { cb_size: 24, flags: 0, h_cursor: 0, pt_x: 0, pt_y: 0 }
-        if WinUser.get_cursor_info(mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && ci.h_cursor != 0 {
-            let cx = ci.pt_x - origin_x
-            let cy = ci.pt_y - origin_y
-            if cx >= 0 && cy >= 0 && cx < cap_w && cy < cap_h {
-                let _ = WinUser.draw_icon_ex(mem_dc, cx, cy, ci.h_cursor, 0, 0, 0, 0, DI_NORMAL)
-            }
+    if !captured_ok {
+        return .None
+    }
+
+    // Composite mouse cursor directly onto the persistent DIBSection (scaled when downsampled).
+    let ci = WinCursorInfo { cb_size: 24, flags: 0, h_cursor: 0, pt_x: 0, pt_y: 0 }
+    if WinUser.get_cursor_info(mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && ci.h_cursor != 0 {
+        let rx = ci.pt_x - origin_x
+        let ry = ci.pt_y - origin_y
+        if rx >= 0 && ry >= 0 && rx < src_w && ry < src_h {
+            let cx = if dst_w == src_w { rx } else { ((rx.to_i64() * dst_w.to_i64()) / src_w.to_i64()).to_i32() }
+            let cy = if dst_h == src_h { ry } else { ((ry.to_i64() * dst_h.to_i64()) / src_h.to_i64()).to_i32() }
+            let _ = WinUser.draw_icon_ex(cap.mem_dc, cx, cy, ci.h_cursor, 0, 0, 0, 0, DI_NORMAL)
         }
     }
 
-    let _ = WinGdi.select_object(mem_dc, old_bm)
-
-    let out_w = cap_w.to_u32()
-    let out_h = cap_h.to_u32()
-    let byte_len = out_w.to_u64() * out_h.to_u64() * 4
-    if captured_ok {
-        if bgra_out.len() != byte_len {
-            bgra_out.clear()
-            bgra_out.resize_u8(byte_len, 255)
-        }
-        let bmi = make_topdown_bmi(cap_w, cap_h)
-        let lines = WinGdi.get_di_bits(mem_dc, hbm, 0, out_h, mut bgra_out, mut bmi, DIB_RGB_COLORS)
-        if lines == 0 {
-            captured_ok = false
-        }
+    let byte_len = dst_w_u.to_u64() * dst_h_u.to_u64() * 4
+    if bgra_out.len() != byte_len {
+        bgra_out.clear()
+        bgra_out.resize_u8(byte_len, 255)
     }
-
-    let _ = WinGdi.delete_object(hbm)
-    let _ = WinGdi.delete_dc(mem_dc)
-    let _ = WinUser.release_dc(0, screen_dc)
-
-    if captured_ok {
-        .Some((out_w, out_h))
-    } else {
-        .None
-    }
+    WinMf.copy_from_raw(mut bgra_out, cap.bits_ptr, std.ffi.CSize.from_u64(byte_len))
+    .Some((dst_w_u, dst_h_u))
 }

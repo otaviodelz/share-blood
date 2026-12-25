@@ -412,11 +412,18 @@ priv fn win_tile_share_loop(
     recycle_ch: std.sync.Channel<Vec<u8>>,
     preview_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> bool needs { WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+) -> bool needs { WinUser, WinGdi, WinMm, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     let fps = normalize_target_fps(target_fps)
     let frame_period_ns: u64 = if fps == FPS_60 { 16_666_667 } else { 33_333_333 }
     let prof = capture_profile(quality)
     let bitrate = win_bitrate_bps(quality, fps)
+
+    // Request 1 ms Windows kernel timer resolution so 60 FPS sleeps accurately instead of snapping to 15.6 ms (30 FPS)!
+    platform_timer_high_res_begin()
+    defer platform_timer_high_res_end()
+
+    let win_cap = WinCapturer.new()
+    defer win_cap.close()
 
     let enc = protocol.TileEncoder.new()
     enc.key_interval = fps.to_u64() * 2
@@ -431,12 +438,12 @@ priv fn win_tile_share_loop(
     let seq: u64 = 0
     let fail_streak: u64 = 0
     let force_key = false
+    let next_deadline_ns = std.sys.Clock.now()
 
     loop {
         if stop_flag.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
             return true
         }
-        let t0 = std.sys.Clock.now()
 
         // Non-blocking live source switch (keeps room, viewers, and TCP/UDP alive!).
         while switch_ch.try_recv() is .Ok(next_target) {
@@ -457,7 +464,7 @@ priv fn win_tile_share_loop(
             force_key = true
         }
 
-        let cap_opt = platform_capture_win_bgra(cur_target, mut raw_bgra)
+        let cap_opt = platform_capture_win_bgra(mut win_cap, cur_target, prof.max_w, mut raw_bgra)
         match cap_opt {
             .Some((sw, sh)) => {
                 fail_streak = 0
@@ -518,15 +525,19 @@ priv fn win_tile_share_loop(
             }
         }
 
-        let elapsed = std.sys.Clock.now() - t0
-        if elapsed < frame_period_ns {
-            let sleep_ms = (frame_period_ns - elapsed) / 1_000_000
-            if sleep_ms > 0 {
-                let slept = try std.tasks.sleep(std.time.millis(sleep_ms.to_i64()))
+        // Drift-free absolute-deadline pacing at 1 ms timer precision.
+        next_deadline_ns += frame_period_ns
+        let now_ns = std.sys.Clock.now()
+        if now_ns < next_deadline_ns {
+            let rem_ms = (next_deadline_ns - now_ns) / 1_000_000
+            if rem_ms > 0 {
+                let slept = try std.tasks.sleep(std.time.millis(rem_ms.to_i64()))
                 if slept.is_err() {
                     return true
                 }
             }
+        } else if now_ns > next_deadline_ns + frame_period_ns * 2 {
+            next_deadline_ns = now_ns
         }
     }
 }
@@ -1080,7 +1091,7 @@ priv fn run_share_once(
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) -> ShareAttemptResult needs { Av, MemCpy, WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) -> ShareAttemptResult needs { Av, MemCpy, WinUser, WinGdi, WinMm, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
     let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
     let fd = match move fd_res {
@@ -1253,7 +1264,7 @@ priv fn run_share_session(
     preview_flag: view Shared<Atomic<bool>>,
     audio_flag: view Shared<Atomic<bool>>,
     stop_flag: view Shared<Atomic<bool>>
-) needs { Av, MemCpy, WinUser, WinGdi, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) needs { Av, MemCpy, WinUser, WinGdi, WinMm, WinMf, WinCom, WinKernel, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     // Drain any stale switch requests from a previous session.
     while switch_ch.try_recv() is .Ok(_) {}
     push_event(ev_sink, .Connecting { message: "conectando ao servidor $server_addr..." })
@@ -1382,6 +1393,9 @@ priv fn run_watch_once(
 
     let udp_active = udp_fd_opt.is_some()
     push_event(ev_sink, .WatchJoined { code: joined_code, viewers: initial_viewers, udp_active })
+
+    platform_timer_high_res_begin()
+    defer platform_timer_high_res_end()
 
     let poller_res = try std.sys.Poll.open()
     let has_poller = false
