@@ -19,10 +19,10 @@ priv const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0x00000000
 priv const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x00000100
 priv const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x00000200
 
-// Standard Media Foundation HRESULTs (signed i32 representation of 0xC00D....)
-priv const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -1072861856 // 0xC00D6D72
-priv const MF_E_TRANSFORM_STREAM_CHANGE: i32 = -1072861873   // 0xC00D6D61
-priv const MF_E_NO_MORE_TYPES: i32 = -1072875852             // 0xC00D36B9
+// Standard Media Foundation HRESULTs (exact signed i32 of 0xC00D....)
+priv const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -1072861838 // 0xC00D6D72
+priv const MF_E_TRANSFORM_STREAM_CHANGE: i32 = -1072861855   // 0xC00D6D61
+priv const MF_E_NO_MORE_TYPES: i32 = -1072875847             // 0xC00D36B9
 
 priv const VT_BOOL: u16 = 11
 priv const VT_UI4: u16 = 19
